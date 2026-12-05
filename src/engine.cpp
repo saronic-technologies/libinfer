@@ -3,8 +3,11 @@
 #include <NvInferPlugin.h>
 #include <NvInferPluginUtils.h>
 #include <NvInferRuntimeBase.h>
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 
 #include "libinfer/src/lib.rs.h"
 
@@ -67,25 +70,79 @@ std::unique_ptr<Engine> load_engine(const Options &options) {
   return engine;
 }
 
+static bool isLogLevel(const std::string &s) {
+  return s == "off" || s == "error" || s == "warn" || s == "info" ||
+         s == "debug" || s == "trace";
+}
+
+// The RUST_LOG level for the libinfer target, lowercased. A libinfer
+// directive takes precedence over a bare global level, and a bare libinfer
+// directive means trace. Empty when neither is present.
+static std::string rustLogLevel() {
+  const char *env = getenv("RUST_LOG");
+  if (env == nullptr) {
+    return "";
+  }
+  std::string global;
+  std::string target;
+  std::stringstream spec(env);
+  std::string directive;
+  while (std::getline(spec, directive, ',')) {
+    std::transform(directive.begin(), directive.end(), directive.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    const auto eq = directive.find('=');
+    if (eq == std::string::npos) {
+      if (isLogLevel(directive)) {
+        global = directive;
+      } else if (directive == "libinfer") {
+        target = "trace";
+      }
+    } else if (directive.substr(0, eq) == "libinfer") {
+      target = directive.substr(eq + 1);
+    }
+  }
+  return target.empty() ? global : target;
+}
+
+Logger::Logger() {
+  const std::string level = rustLogLevel();
+  if (level == "off") {
+    reportableSeverity = Severity::kINTERNAL_ERROR;
+  } else if (level == "error") {
+    reportableSeverity = Severity::kERROR;
+  } else if (level == "info") {
+    reportableSeverity = Severity::kINFO;
+  } else if (level == "debug" || level == "trace") {
+    reportableSeverity = Severity::kVERBOSE;
+  }
+}
+
 static void init_logger() {
   spdlog::set_pattern("%+", spdlog::pattern_time_type::utc);
   spdlog::set_default_logger(spdlog::stderr_color_mt("libinfer"));
 
-  const char *rustLogLevel = getenv("RUST_LOG");
-  if (rustLogLevel == nullptr) {
-    spdlog::set_level(spdlog::level::warn);
+  const std::string level = rustLogLevel();
+  if (level == "off") {
+    spdlog::set_level(spdlog::level::off);
+  } else if (level == "error") {
+    spdlog::set_level(spdlog::level::err);
+  } else if (level == "info") {
+    spdlog::set_level(spdlog::level::info);
+  } else if (level == "debug" || level == "trace") {
+    spdlog::set_level(spdlog::level::debug);
   } else {
-    std::string level(rustLogLevel);
-    if (level == "error") {
-      spdlog::set_level(spdlog::level::err);
-    } else if (level == "warn") {
-      spdlog::set_level(spdlog::level::warn);
-    } else if (level == "info") {
-      spdlog::set_level(spdlog::level::info);
-    } else if (level == "debug" || level == "trace") {
-      spdlog::set_level(spdlog::level::debug);
-    }
+    spdlog::set_level(spdlog::level::warn);
   }
+}
+
+static Dims inputProfileShape(const ICudaEngine &engine, const char *name,
+                              OptProfileSelector selector) {
+  const Dims shape = engine.getProfileShape(name, 0, selector);
+  if (shape.nbDims < 1 || shape.d[0] < 0) {
+    throw std::runtime_error("Input has no leading batch dimension: " +
+                             std::string(name));
+  }
+  return shape;
 }
 
 Engine::Engine(const Options &options) : kEnginePath(options.path) {
@@ -147,33 +204,17 @@ void Engine::load() {
     metadata.dataType = tensorDataType;
     metadata.dataTypeSize = getDataTypeSize(tensorDataType);
     metadata.dims = tensorShape;
-    mTensorMetadata.push_back(std::move(metadata));
 
     if (tensorType == TensorIOMode::kINPUT) {
-      int32_t minBatch =
-          mEngine->getProfileShape(tensorName, 0, OptProfileSelector::kMIN)
+      metadata.minBatch =
+          inputProfileShape(*mEngine, tensorName, OptProfileSelector::kMIN)
               .d[0];
-      int32_t optBatch =
-          mEngine->getProfileShape(tensorName, 0, OptProfileSelector::kOPT)
+      metadata.optBatch =
+          inputProfileShape(*mEngine, tensorName, OptProfileSelector::kOPT)
               .d[0];
-      int32_t maxBatch =
-          mEngine->getProfileShape(tensorName, 0, OptProfileSelector::kMAX)
+      metadata.maxBatch =
+          inputProfileShape(*mEngine, tensorName, OptProfileSelector::kMAX)
               .d[0];
-
-      if (mMinBatchSize == 0) {
-        mMinBatchSize = minBatch;
-        mOptBatchSize = optBatch;
-        mMaxBatchSize = maxBatch;
-      } else if (minBatch != mMinBatchSize || optBatch != mOptBatchSize ||
-                 maxBatch != mMaxBatchSize) {
-        throw std::runtime_error(
-            "Inconsistent batch profile across input tensors: '" +
-            metadata.name + "' has [" + std::to_string(minBatch) + "," +
-            std::to_string(optBatch) + "," + std::to_string(maxBatch) +
-            "] but expected [" + std::to_string(mMinBatchSize) + "," +
-            std::to_string(mOptBatchSize) + "," +
-            std::to_string(mMaxBatchSize) + "]");
-      }
     } else if (tensorType == TensorIOMode::kOUTPUT) {
       uint32_t outputLen = 1;
       for (int j = 1; j < tensorShape.nbDims; ++j) {
@@ -184,32 +225,64 @@ void Engine::load() {
       throw std::runtime_error(
           "Error, IO Tensor is neither an input or output!");
     }
+    mTensorMetadata.push_back(std::move(metadata));
+  }
+
+  resolve_output_batches();
+}
+
+void Engine::resolve_output_batches() {
+  const OptProfileSelector selectors[] = {OptProfileSelector::kMIN,
+                                          OptProfileSelector::kOPT,
+                                          OptProfileSelector::kMAX};
+  for (const auto selector : selectors) {
+    for (const auto &meta : mTensorMetadata) {
+      if (meta.ioMode != TensorIOMode::kINPUT) {
+        continue;
+      }
+      const Dims shape =
+          inputProfileShape(*mEngine, meta.name.c_str(), selector);
+      if (!mContext->setInputShape(meta.name.c_str(), shape)) {
+        throw std::runtime_error("Failed to set profile shape for input: " +
+                                 meta.name);
+      }
+    }
+    for (auto &meta : mTensorMetadata) {
+      if (meta.ioMode != TensorIOMode::kOUTPUT) {
+        continue;
+      }
+      const Dims shape = mContext->getTensorShape(meta.name.c_str());
+      if (shape.nbDims < 1 || shape.d[0] < 0) {
+        throw std::runtime_error(
+            "Output leading dimension does not follow from input shapes: " +
+            meta.name);
+      }
+      switch (selector) {
+      case OptProfileSelector::kMIN:
+        meta.minBatch = shape.d[0];
+        break;
+      case OptProfileSelector::kOPT:
+        meta.optBatch = shape.d[0];
+        break;
+      case OptProfileSelector::kMAX:
+        meta.maxBatch = shape.d[0];
+        break;
+      }
+    }
   }
 }
 
-void Engine::enqueue(const uint64_t *input_ptrs, size_t num_inputs,
-                     const uint64_t *output_ptrs, size_t num_outputs,
-                     cudaStream_t stream, uint32_t batch_size) {
-  if (batch_size < static_cast<uint32_t>(mMinBatchSize)) {
-    throw std::runtime_error(
-        "Batch size " + std::to_string(batch_size) +
-        " is less than minimum: " + std::to_string(mMinBatchSize));
-  }
-  if (batch_size > static_cast<uint32_t>(mMaxBatchSize)) {
-    throw std::runtime_error(
-        "Batch size " + std::to_string(batch_size) +
-        " is greater than maximum: " + std::to_string(mMaxBatchSize));
-  }
-
-  if (num_inputs != get_num_inputs()) {
+std::vector<uint32_t> Engine::enqueue(rust::Slice<const Input> inputs,
+                                      rust::Slice<const uint64_t> outputs,
+                                      cudaStream_t stream) {
+  if (inputs.size() != get_num_inputs()) {
     throw std::runtime_error("Expected " + std::to_string(get_num_inputs()) +
-                             " input pointers, got " +
-                             std::to_string(num_inputs));
+                             " inputs, got " + std::to_string(inputs.size()));
   }
-  if (num_outputs != get_num_outputs()) {
+  if (outputs.size() != get_num_outputs()) {
     throw std::runtime_error("Expected " + std::to_string(get_num_outputs()) +
                              " output pointers, got " +
-                             std::to_string(num_outputs));
+                             std::to_string(outputs.size()));
   }
 
   size_t inputIdx = 0;
@@ -219,15 +292,26 @@ void Engine::enqueue(const uint64_t *input_ptrs, size_t num_inputs,
     const auto &meta = mTensorMetadata[i];
 
     if (meta.ioMode == TensorIOMode::kINPUT) {
+      const uint32_t batch = inputs[inputIdx].batch;
+      if (batch < static_cast<uint32_t>(meta.minBatch)) {
+        throw std::runtime_error(
+            "Batch size " + std::to_string(batch) + " for '" + meta.name +
+            "' is less than minimum: " + std::to_string(meta.minBatch));
+      }
+      if (batch > static_cast<uint32_t>(meta.maxBatch)) {
+        throw std::runtime_error(
+            "Batch size " + std::to_string(batch) + " for '" + meta.name +
+            "' is greater than maximum: " + std::to_string(meta.maxBatch));
+      }
       Dims inputDims = meta.dims;
-      inputDims.d[0] = batch_size;
+      inputDims.d[0] = batch;
       if (!mContext->setInputShape(meta.name.c_str(), inputDims)) {
         throw std::runtime_error("Failed to set input shape for tensor: " +
                                  meta.name);
       }
       if (!mContext->setTensorAddress(
               meta.name.c_str(),
-              reinterpret_cast<void *>(input_ptrs[inputIdx]))) {
+              reinterpret_cast<void *>(inputs[inputIdx].ptr))) {
         throw std::runtime_error("Unable to set tensor address for: " +
                                  meta.name);
       }
@@ -235,7 +319,7 @@ void Engine::enqueue(const uint64_t *input_ptrs, size_t num_inputs,
     } else {
       if (!mContext->setTensorAddress(
               meta.name.c_str(),
-              reinterpret_cast<void *>(output_ptrs[outputIdx]))) {
+              reinterpret_cast<void *>(outputs[outputIdx]))) {
         throw std::runtime_error("Unable to set tensor address for: " +
                                  meta.name);
       }
@@ -247,39 +331,68 @@ void Engine::enqueue(const uint64_t *input_ptrs, size_t num_inputs,
     throw std::runtime_error("Error, not all required dimensions specified.");
   }
 
+  std::vector<uint32_t> outputBatches;
+  outputBatches.reserve(outputs.size());
+  for (const auto &meta : mTensorMetadata) {
+    if (meta.ioMode != TensorIOMode::kOUTPUT) {
+      continue;
+    }
+    const Dims shape = mContext->getTensorShape(meta.name.c_str());
+    if (shape.nbDims < 1 || shape.d[0] < 0) {
+      throw std::runtime_error("Unresolved shape for output tensor: " +
+                               meta.name);
+    }
+    if (shape.d[0] > meta.maxBatch) {
+      throw std::runtime_error(
+          "Output '" + meta.name + "' leading dimension " +
+          std::to_string(shape.d[0]) + " exceeds reported maximum: " +
+          std::to_string(meta.maxBatch));
+    }
+    outputBatches.push_back(static_cast<uint32_t>(shape.d[0]));
+  }
+
   if (!mContext->enqueueV3(stream)) {
     throw std::runtime_error("Inference execution failed");
   }
+  return outputBatches;
 }
 
-void Engine::infer(const uint64_t *input_ptrs, size_t num_inputs,
-                   const uint64_t *output_ptrs, size_t num_outputs,
-                   uint64_t stream, uint32_t batch_size) {
-  auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  enqueue(input_ptrs, num_inputs, output_ptrs, num_outputs, cuda_stream,
-          batch_size);
-  checkCudaErrorCode(cudaStreamSynchronize(cuda_stream));
+rust::Vec<uint32_t> Engine::infer(rust::Slice<const Input> inputs,
+                                  rust::Slice<const uint64_t> outputs,
+                                  uint64_t stream) {
+  auto outputBatches = infer_async(inputs, outputs, stream);
+  checkCudaErrorCode(
+      cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
+  return outputBatches;
 }
 
-void Engine::infer_async(const uint64_t *input_ptrs, size_t num_inputs,
-                         const uint64_t *output_ptrs, size_t num_outputs,
-                         uint64_t stream, uint32_t batch_size) {
-  auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  enqueue(input_ptrs, num_inputs, output_ptrs, num_outputs, cuda_stream,
-          batch_size);
+rust::Vec<uint32_t> Engine::infer_async(rust::Slice<const Input> inputs,
+                                        rust::Slice<const uint64_t> outputs,
+                                        uint64_t stream) {
+  const auto outputBatches =
+      enqueue(inputs, outputs, reinterpret_cast<cudaStream_t>(stream));
+  rust::Vec<uint32_t> rv;
+  rv.reserve(outputBatches.size());
+  for (const auto b : outputBatches) {
+    rv.push_back(b);
+  }
+  return rv;
 }
 
 rust::Vec<TensorInfo> Engine::get_input_dims() const {
   rust::Vec<TensorInfo> result;
   for (const auto &meta : mTensorMetadata) {
     if (meta.ioMode == TensorIOMode::kINPUT) {
-      TensorInfo info;
+      TensorInfo info{};
       info.name = meta.name;
       resize(info.dims, 0);
       for (int j = 1; j < meta.dims.nbDims; ++j) {
         info.dims.push_back(static_cast<uint32_t>(meta.dims.d[j]));
       }
       info.dtype = toTensorDataType(meta.dataType);
+      info.batch.min = static_cast<uint32_t>(meta.minBatch);
+      info.batch.opt = static_cast<uint32_t>(meta.optBatch);
+      info.batch.max = static_cast<uint32_t>(meta.maxBatch);
       result.push_back(std::move(info));
     }
   }
@@ -290,25 +403,20 @@ rust::Vec<TensorInfo> Engine::get_output_dims() const {
   rust::Vec<TensorInfo> result;
   for (const auto &meta : mTensorMetadata) {
     if (meta.ioMode == TensorIOMode::kOUTPUT) {
-      TensorInfo info;
+      TensorInfo info{};
       info.name = meta.name;
       resize(info.dims, 0);
       for (int j = 1; j < meta.dims.nbDims; ++j) {
         info.dims.push_back(static_cast<uint32_t>(meta.dims.d[j]));
       }
       info.dtype = toTensorDataType(meta.dataType);
+      info.batch.min = static_cast<uint32_t>(meta.minBatch);
+      info.batch.opt = static_cast<uint32_t>(meta.optBatch);
+      info.batch.max = static_cast<uint32_t>(meta.maxBatch);
       result.push_back(std::move(info));
     }
   }
   return result;
-}
-
-rust::Vec<uint32_t> Engine::_get_batch_dims() const {
-  rust::Vec<uint32_t> rv;
-  rv.push_back(mMinBatchSize);
-  rv.push_back(mOptBatchSize);
-  rv.push_back(mMaxBatchSize);
-  return rv;
 }
 
 uint32_t Engine::get_output_len() const {
