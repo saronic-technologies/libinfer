@@ -12,6 +12,7 @@
 #include "rust/cxx.h"
 
 struct EngineMemory;
+struct Input;
 struct Options;
 struct TensorInfo;
 enum class TensorDataType : uint8_t;
@@ -55,20 +56,20 @@ public:
 
   void load();
 
-  // Enqueue inference with caller-provided device pointers and stream.
-  // Synchronizes the stream before returning.
-  void infer(const uint64_t *input_ptrs, size_t num_inputs,
-             const uint64_t *output_ptrs, size_t num_outputs, uint64_t stream,
-             uint32_t batch_size);
+  // Enqueue inference with caller-provided device pointers, stream, and a
+  // leading dimension per input. Synchronizes the stream before returning.
+  // Returns the leading dimension of each output.
+  rust::Vec<uint32_t> infer(rust::Slice<const Input> inputs,
+                            rust::Slice<const uint64_t> outputs,
+                            uint64_t stream);
 
   // Same as infer() but does not synchronize. Caller is responsible.
-  void infer_async(const uint64_t *input_ptrs, size_t num_inputs,
-                   const uint64_t *output_ptrs, size_t num_outputs,
-                   uint64_t stream, uint32_t batch_size);
+  rust::Vec<uint32_t> infer_async(rust::Slice<const Input> inputs,
+                                  rust::Slice<const uint64_t> outputs,
+                                  uint64_t stream);
 
   rust::Vec<TensorInfo> get_input_dims() const;
   rust::Vec<TensorInfo> get_output_dims() const;
-  rust::Vec<uint32_t> _get_batch_dims() const;
   uint32_t get_output_len() const;
   size_t get_num_inputs() const;
   size_t get_num_outputs() const;
@@ -81,17 +82,19 @@ private:
     nvinfer1::DataType dataType;
     size_t dataTypeSize;
     nvinfer1::Dims dims;
+    int32_t minBatch = 0;
+    int32_t optBatch = 0;
+    int32_t maxBatch = 0;
   };
 
-  void enqueue(const uint64_t *input_ptrs, size_t num_inputs,
-               const uint64_t *output_ptrs, size_t num_outputs,
-               cudaStream_t stream, uint32_t batch_size);
+  void resolve_output_batches();
+
+  std::vector<uint32_t> enqueue(rust::Slice<const Input> inputs,
+                                rust::Slice<const uint64_t> outputs,
+                                cudaStream_t stream);
 
   std::vector<TensorMetadata> mTensorMetadata;
   std::vector<uint32_t> mOutputLengths;
-  int32_t mMinBatchSize = 0;
-  int32_t mOptBatchSize = 0;
-  int32_t mMaxBatchSize = 0;
 
   std::unique_ptr<nvinfer1::IRuntime> mRuntime;
   std::unique_ptr<nvinfer1::ICudaEngine> mEngine;

@@ -7,7 +7,7 @@
 
 use clap::Parser;
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
-use libinfer::{Engine, Options};
+use libinfer::{Engine, Input, Options};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -49,7 +49,7 @@ fn main() {
 
     let input_infos = engine.get_input_dims();
     let output_infos = engine.get_output_dims();
-    let batch_dims = engine.get_batch_dims();
+    let batch_dims = input_infos[0].batch;
 
     info!("Engine loaded successfully");
     info!(
@@ -93,19 +93,25 @@ fn main() {
             .iter_mut()
             .map(|b| b.device_ptr_mut(&stream))
             .collect();
-        let input_ptrs: Vec<_> = input_refs.iter().map(|(ptr, _)| *ptr).collect();
+        let inputs: Vec<_> = input_refs
+            .iter()
+            .map(|&(ptr, _)| Input {
+                ptr,
+                batch: batch_size,
+            })
+            .collect();
         let output_ptrs: Vec<_> = output_refs.iter().map(|(ptr, _)| *ptr).collect();
 
         for _ in 0..5 {
-            let _ = engine.infer(&input_ptrs, &output_ptrs, stream.cu_stream(), batch_size);
+            let _ = engine.infer(&inputs, &output_ptrs, stream.cu_stream());
         }
 
         let start = Instant::now();
-        let result = engine.infer(&input_ptrs, &output_ptrs, stream.cu_stream(), batch_size);
+        let result = engine.infer(&inputs, &output_ptrs, stream.cu_stream());
         let elapsed = start.elapsed();
 
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 info!("Inference successful!");
                 info!("Inference time: {:?}", elapsed);
                 info!(
