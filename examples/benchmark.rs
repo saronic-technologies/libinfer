@@ -7,7 +7,7 @@
 
 use clap::Parser;
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
-use libinfer::{Engine, Options};
+use libinfer::{Engine, Input, Options};
 use std::path::PathBuf;
 use std::process;
 use std::time::{Duration, Instant};
@@ -56,7 +56,7 @@ fn main() {
 
     let input_infos = engine.get_input_dims();
     let output_infos = engine.get_output_dims();
-    let batch_size = engine.get_batch_dims().opt;
+    let batch_size = input_infos[0].batch.opt;
 
     let stream = ctx.new_stream().expect("failed to create stream");
 
@@ -83,13 +83,19 @@ fn main() {
         .iter_mut()
         .map(|b| b.device_ptr_mut(&stream))
         .collect();
-    let input_ptrs: Vec<_> = input_refs.iter().map(|(ptr, _)| *ptr).collect();
+    let inputs: Vec<_> = input_refs
+        .iter()
+        .map(|&(ptr, _)| Input {
+            ptr,
+            batch: batch_size,
+        })
+        .collect();
     let output_ptrs: Vec<_> = output_refs.iter().map(|(ptr, _)| *ptr).collect();
 
     info!("Warming up...");
     for _ in 0..1024 {
         engine
-            .infer(&input_ptrs, &output_ptrs, stream.cu_stream(), batch_size)
+            .infer(&inputs, &output_ptrs, stream.cu_stream())
             .unwrap();
     }
 
@@ -100,7 +106,7 @@ fn main() {
     for i in 0..args.iterations {
         let start = Instant::now();
         engine
-            .infer(&input_ptrs, &output_ptrs, stream.cu_stream(), batch_size)
+            .infer(&inputs, &output_ptrs, stream.cu_stream())
             .unwrap();
         let elapsed = start.elapsed();
         latencies.push(elapsed);

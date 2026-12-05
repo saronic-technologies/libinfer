@@ -8,7 +8,7 @@
 
 use clap::Parser;
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
-use libinfer::{Engine, Options};
+use libinfer::{Engine, Input, Options};
 use std::path::PathBuf;
 use std::process;
 use tracing::subscriber::set_global_default;
@@ -52,7 +52,7 @@ fn main() {
 
     let input_infos = engine.get_input_dims();
     let output_infos = engine.get_output_dims();
-    let batch_dims = engine.get_batch_dims();
+    let batch_dims = input_infos[0].batch;
     let batch_size = batch_dims.opt;
 
     info!("Engine loaded successfully");
@@ -89,7 +89,13 @@ fn main() {
         .iter_mut()
         .map(|b| b.device_ptr_mut(&stream))
         .collect();
-    let input_ptrs: Vec<_> = input_refs.iter().map(|(ptr, _)| *ptr).collect();
+    let inputs: Vec<_> = input_refs
+        .iter()
+        .map(|&(ptr, _)| Input {
+            ptr,
+            batch: batch_size,
+        })
+        .collect();
     let output_ptrs: Vec<_> = output_refs.iter().map(|(ptr, _)| *ptr).collect();
 
     info!("Running inference for {} iterations...", args.iterations);
@@ -98,7 +104,7 @@ fn main() {
         if i % (args.iterations / 10).max(1) == 0 {
             info!("Iteration {}/{}", i, args.iterations);
         }
-        if let Err(e) = engine.infer(&input_ptrs, &output_ptrs, stream.cu_stream(), batch_size) {
+        if let Err(e) = engine.infer(&inputs, &output_ptrs, stream.cu_stream()) {
             error!("Inference error: {e}");
             break;
         }

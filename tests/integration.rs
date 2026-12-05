@@ -1,6 +1,6 @@
 use approx::assert_relative_eq;
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
-use libinfer::{Engine, Options, TensorDataType};
+use libinfer::{BatchDims, Engine, Input, Options, TensorDataType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +21,10 @@ fn load_engine(name: &str, ctx: &Arc<CudaContext>) -> Engine {
         path: path.to_string_lossy().to_string(),
     };
     Engine::new(&options).expect("failed to load engine")
+}
+
+fn bind(ptr: u64, batch: u32) -> Input {
+    Input { ptr, batch }
 }
 
 fn f32_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -106,7 +110,7 @@ fn test_wrong_num_inputs() {
     let (op, _) = out_buf.device_ptr_mut(&stream);
 
     // engine expects 2 inputs, pass 1
-    let result = engine.infer(&[ip], &[op], stream.cu_stream(), 1);
+    let result = engine.infer(&[bind(ip, 1)], &[op], stream.cu_stream());
     assert!(result.is_err());
 }
 
@@ -125,7 +129,7 @@ fn test_wrong_num_outputs() {
     let (op_b, _) = out_b.device_ptr_mut(&stream);
 
     // engine expects 1 output, pass 2
-    let result = engine.infer(&[ip], &[op_a, op_b], stream.cu_stream(), 1);
+    let result = engine.infer(&[bind(ip, 1)], &[op_a, op_b], stream.cu_stream());
     assert!(result.is_err());
 }
 
@@ -142,7 +146,7 @@ fn test_batch_size_below_min() {
     let (op, _) = out_buf.device_ptr_mut(&stream);
 
     // min batch is 1, pass 0
-    let result = engine.infer(&[ip], &[op], stream.cu_stream(), 0);
+    let result = engine.infer(&[bind(ip, 0)], &[op], stream.cu_stream());
     assert!(result.is_err());
 }
 
@@ -159,7 +163,7 @@ fn test_batch_size_above_max() {
     let (op, _) = out_buf.device_ptr_mut(&stream);
 
     // max batch is 8, pass 9
-    let result = engine.infer(&[ip], &[op], stream.cu_stream(), 9);
+    let result = engine.infer(&[bind(ip, 9)], &[op], stream.cu_stream());
     assert!(result.is_err());
 }
 
@@ -172,11 +176,15 @@ fn test_batch_size_above_max() {
 fn test_dynamic_batch_dims() {
     let ctx = cuda_ctx();
     let engine = load_engine("test_dynamic.engine", &ctx);
-    let batch = engine.get_batch_dims();
-
-    assert_eq!(batch.min, 1);
-    assert_eq!(batch.opt, 4);
-    assert_eq!(batch.max, 8);
+    let batch = engine.get_input_dims()[0].batch;
+    assert_eq!(
+        batch,
+        BatchDims {
+            min: 1,
+            opt: 4,
+            max: 8
+        }
+    );
 
     assert_eq!(engine.get_num_inputs(), 1);
     assert_eq!(engine.get_num_outputs(), 1);
@@ -219,7 +227,7 @@ fn test_dynamic_batch_single() {
         let (ip, _) = input_buf.device_ptr(&stream);
         let (op, _) = output_buf.device_ptr_mut(&stream);
         engine
-            .infer(&[ip], &[op], stream.cu_stream(), 1)
+            .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
             .expect("inference failed");
     }
 
@@ -244,7 +252,7 @@ fn test_dynamic_batch_multiple() {
         let (ip, _) = input_buf.device_ptr(&stream);
         let (op, _) = output_buf.device_ptr_mut(&stream);
         engine
-            .infer(&[ip], &[op], stream.cu_stream(), 3)
+            .infer(&[bind(ip, 3)], &[op], stream.cu_stream())
             .expect("inference failed");
     }
 
@@ -283,10 +291,16 @@ fn test_multi_input_metadata() {
     assert_eq!(outputs[0].dtype, TensorDataType::FP32);
     assert_eq!(engine.get_output_len(), 2);
 
-    let batch = engine.get_batch_dims();
-    assert_eq!(batch.min, 1);
-    assert_eq!(batch.opt, 4);
-    assert_eq!(batch.max, 8);
+    for input in &inputs {
+        assert_eq!(
+            input.batch,
+            BatchDims {
+                min: 1,
+                opt: 4,
+                max: 8
+            }
+        );
+    }
 
     let mem = engine.memory();
     println!(
@@ -317,7 +331,7 @@ fn test_multi_input_inference() {
         let (pb, _) = buf_b.device_ptr(&stream);
         let (op, _) = output_buf.device_ptr_mut(&stream);
         engine
-            .infer(&[pa, pb], &[op], stream.cu_stream(), 1)
+            .infer(&[bind(pa, 1), bind(pb, 1)], &[op], stream.cu_stream())
             .expect("inference failed");
     }
 
@@ -347,7 +361,7 @@ fn test_multi_input_batch() {
         let (pb, _) = buf_b.device_ptr(&stream);
         let (op, _) = output_buf.device_ptr_mut(&stream);
         engine
-            .infer(&[pa, pb], &[op], stream.cu_stream(), 2)
+            .infer(&[bind(pa, 2), bind(pb, 2)], &[op], stream.cu_stream())
             .expect("inference failed");
     }
 
@@ -359,4 +373,118 @@ fn test_multi_input_batch() {
     // row 1
     assert_relative_eq!(output[2], 0.0, epsilon = 1e-3);
     assert_relative_eq!(output[3], 10.0, epsilon = 1e-3);
+}
+
+// --- Mixed batch tests (test_mixed_batch.engine) ---
+// Model: picked = sum(gather(rows, index), axis=1), doubled = rows * 2
+// rows (n, 3) in [1, 4], index (m,) in [1, 8]
+
+fn i64_to_bytes(v: &[i64]) -> Vec<u8> {
+    v.iter().flat_map(|i| i.to_le_bytes()).collect()
+}
+
+#[test]
+fn test_mixed_batch_metadata() {
+    let ctx = cuda_ctx();
+    let engine = load_engine("test_mixed_batch.engine", &ctx);
+
+    let inputs = engine.get_input_dims();
+    assert_eq!(inputs[0].name, "rows");
+    assert_eq!(
+        inputs[0].batch,
+        BatchDims {
+            min: 1,
+            opt: 2,
+            max: 4
+        }
+    );
+    assert_eq!(inputs[1].name, "index");
+    assert_eq!(inputs[1].dtype, TensorDataType::INT64);
+    assert_eq!(
+        inputs[1].batch,
+        BatchDims {
+            min: 1,
+            opt: 4,
+            max: 8
+        }
+    );
+
+    let outputs = engine.get_output_dims();
+    assert_eq!(outputs[0].name, "picked");
+    assert_eq!(
+        outputs[0].batch,
+        BatchDims {
+            min: 1,
+            opt: 4,
+            max: 8
+        }
+    );
+    assert_eq!(outputs[1].name, "doubled");
+    assert_eq!(
+        outputs[1].batch,
+        BatchDims {
+            min: 1,
+            opt: 2,
+            max: 4
+        }
+    );
+}
+
+#[test]
+fn test_mixed_batch_inference() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine("test_mixed_batch.engine", &ctx);
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let rows = f32_to_bytes(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0]);
+    let index = i64_to_bytes(&[1, 0, 1]);
+    let rows_buf = stream.clone_htod(&rows).expect("H2D failed");
+    let index_buf = stream.clone_htod(&index).expect("H2D failed");
+    let mut picked_buf = stream.alloc_zeros::<u8>(3 * 4).expect("alloc failed");
+    let mut doubled_buf = stream.alloc_zeros::<u8>(2 * 3 * 4).expect("alloc failed");
+
+    let out_batches = {
+        let (rp, _) = rows_buf.device_ptr(&stream);
+        let (ip, _) = index_buf.device_ptr(&stream);
+        let (pp, _) = picked_buf.device_ptr_mut(&stream);
+        let (dp, _) = doubled_buf.device_ptr_mut(&stream);
+        engine
+            .infer(&[bind(rp, 2), bind(ip, 3)], &[pp, dp], stream.cu_stream())
+            .expect("inference failed")
+    };
+    assert_eq!(out_batches, &[3, 2]);
+
+    let picked = bytes_to_f32(&stream.clone_dtoh(&picked_buf).expect("D2H failed"));
+    for (got, want) in picked.iter().zip([60.0, 6.0, 60.0]) {
+        assert_relative_eq!(*got, want, epsilon = 1e-3);
+    }
+    let doubled = bytes_to_f32(&stream.clone_dtoh(&doubled_buf).expect("D2H failed"));
+    for (got, want) in doubled.iter().zip([2.0, 4.0, 6.0, 20.0, 40.0, 60.0]) {
+        assert_relative_eq!(*got, want, epsilon = 1e-3);
+    }
+}
+
+#[test]
+fn test_mixed_batch_checks_each_input_range() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine("test_mixed_batch.engine", &ctx);
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let rows_buf = stream.alloc_zeros::<u8>(5 * 3 * 4).expect("alloc failed");
+    let index_buf = stream.alloc_zeros::<u8>(9 * 8).expect("alloc failed");
+    let mut picked_buf = stream.alloc_zeros::<u8>(9 * 4).expect("alloc failed");
+    let mut doubled_buf = stream.alloc_zeros::<u8>(5 * 3 * 4).expect("alloc failed");
+
+    let (rp, _) = rows_buf.device_ptr(&stream);
+    let (ip, _) = index_buf.device_ptr(&stream);
+    let (pp, _) = picked_buf.device_ptr_mut(&stream);
+    let (dp, _) = doubled_buf.device_ptr_mut(&stream);
+    let outs = [pp, dp];
+
+    assert!(engine
+        .infer(&[bind(rp, 5), bind(ip, 1)], &outs, stream.cu_stream())
+        .is_err());
+    assert!(engine
+        .infer(&[bind(rp, 1), bind(ip, 9)], &outs, stream.cu_stream())
+        .is_err());
 }

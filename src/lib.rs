@@ -16,11 +16,25 @@ mod ffi {
         BOOL,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct BatchDims {
+        min: u32,
+        opt: u32,
+        max: u32,
+    }
+
     #[derive(Debug, Clone)]
     struct TensorInfo {
         name: String,
         dims: Vec<u32>,
         dtype: TensorDataType,
+        batch: BatchDims,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Input {
+        ptr: u64,
+        batch: u32,
     }
 
     #[derive(Debug, Clone)]
@@ -64,7 +78,6 @@ mod ffi {
 
         fn get_input_dims(self: &Engine) -> Vec<TensorInfo>;
         fn get_output_dims(self: &Engine) -> Vec<TensorInfo>;
-        fn _get_batch_dims(self: &Engine) -> Vec<u32>;
         fn get_output_len(self: &Engine) -> u32;
         fn get_num_inputs(self: &Engine) -> usize;
         fn get_num_outputs(self: &Engine) -> usize;
@@ -72,17 +85,14 @@ mod ffi {
 
         /// # Safety
         ///
-        /// Pointer arrays and stream must be valid. Device memory must be
-        /// large enough for the given batch_size.
+        /// Pointers and stream must be valid. Device memory must be large
+        /// enough for the shapes the input batches produce.
         unsafe fn infer(
             self: Pin<&mut Engine>,
-            input_ptrs: *const u64,
-            num_inputs: usize,
-            output_ptrs: *const u64,
-            num_outputs: usize,
+            inputs: &[Input],
+            outputs: &[u64],
             stream: u64,
-            batch_size: u32,
-        ) -> Result<()>;
+        ) -> Result<Vec<u32>>;
 
         /// # Safety
         ///
@@ -90,17 +100,14 @@ mod ffi {
         /// reading outputs.
         unsafe fn infer_async(
             self: Pin<&mut Engine>,
-            input_ptrs: *const u64,
-            num_inputs: usize,
-            output_ptrs: *const u64,
-            num_outputs: usize,
+            inputs: &[Input],
+            outputs: &[u64],
             stream: u64,
-            batch_size: u32,
-        ) -> Result<()>;
+        ) -> Result<Vec<u32>>;
     }
 }
 
-pub use ffi::{EngineMemory, Options, TensorDataType, TensorInfo};
+pub use ffi::{BatchDims, EngineMemory, Input, Options, TensorDataType, TensorInfo};
 
 impl TensorDataType {
     /// Size in bytes of a single element of this type.
@@ -129,17 +136,6 @@ impl TensorInfo {
 
 unsafe impl Send for ffi::Engine {}
 
-/// Batch dimension constraints.
-#[derive(Debug, Clone)]
-pub struct BatchDims {
-    /// Minimum supported batch size.
-    pub min: u32,
-    /// Optimal batch size.
-    pub opt: u32,
-    /// Maximum supported batch size.
-    pub max: u32,
-}
-
 /// TensorRT inference engine.
 pub struct Engine {
     inner: UniquePtr<ffi::Engine>,
@@ -154,43 +150,29 @@ impl Engine {
         Ok(Self { inner })
     }
 
-    /// Run inference synchronously. Blocks until complete.
+    /// Run inference synchronously. Returns the leading dimension of each
+    /// output.
     pub fn infer(
         &mut self,
-        inputs: &[CUdeviceptr],
+        inputs: &[Input],
         outputs: &[CUdeviceptr],
         stream: CUstream,
-        batch_size: u32,
-    ) -> Result<(), Exception> {
-        unsafe {
-            self.inner.pin_mut().infer(
-                inputs.as_ptr(),
-                inputs.len(),
-                outputs.as_ptr(),
-                outputs.len(),
-                stream as u64,
-                batch_size,
-            )
-        }
+    ) -> Result<Vec<u32>, Exception> {
+        unsafe { self.inner.pin_mut().infer(inputs, outputs, stream as u64) }
     }
 
-    /// Enqueue inference and return immediately.
+    /// Enqueue inference and return immediately. Returns the leading
+    /// dimension of each output.
     pub fn infer_async(
         &mut self,
-        inputs: &[CUdeviceptr],
+        inputs: &[Input],
         outputs: &[CUdeviceptr],
         stream: CUstream,
-        batch_size: u32,
-    ) -> Result<(), Exception> {
+    ) -> Result<Vec<u32>, Exception> {
         unsafe {
-            self.inner.pin_mut().infer_async(
-                inputs.as_ptr(),
-                inputs.len(),
-                outputs.as_ptr(),
-                outputs.len(),
-                stream as u64,
-                batch_size,
-            )
+            self.inner
+                .pin_mut()
+                .infer_async(inputs, outputs, stream as u64)
         }
     }
 
@@ -202,16 +184,6 @@ impl Engine {
     /// Get output tensor metadata.
     pub fn get_output_dims(&self) -> Vec<TensorInfo> {
         self.inner.get_output_dims().into_iter().collect()
-    }
-
-    /// Get batch dimension constraints.
-    pub fn get_batch_dims(&self) -> BatchDims {
-        let vs = self.inner._get_batch_dims();
-        BatchDims {
-            min: vs[0],
-            opt: vs[1],
-            max: vs[2],
-        }
     }
 
     /// Number of input tensors.

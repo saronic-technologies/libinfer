@@ -6,3 +6,4 @@ target/
 .clangd
 .ccls-cache
 .direnv/
+.pre-commit-config.yaml
