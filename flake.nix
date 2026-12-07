@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     jetpack-nixos.url = "github:anduril/jetpack-nixos";
     pre-commit-hooks = {
@@ -22,8 +22,7 @@
           config.allowUnfree = true;
         };
         cudaPackages = if system == "aarch64-linux" then jetpack-nixos.legacyPackages.aarch64-linux.cudaPackages else pkgs.cudaPackages;
-        tensorrt = if system == "aarch64-linux" then jetpack-nixos.legacyPackages.aarch64-linux.cudaPackages.tensorrt else pkgs.cudaPackages.tensorrt;
-        inherit (cudaPackages) cudatoolkit cudnn cuda_cudart;
+        inherit (cudaPackages) cudatoolkit cudnn cuda_cudart tensorrt;
 
         python = pkgs.python3.withPackages (ps: with ps; [
           numpy
@@ -34,14 +33,12 @@
           bacon
           cmake
           cmake-format
-          clang
           clang-tools
           linuxHeaders
           llvmPackages.compiler-rt
           nixpkgs-fmt
           openssl
           pkg-config
-          pre-commit
           cudatoolkit
           tensorrt
           rustc
@@ -69,10 +66,6 @@
           fmt
         ]);
 
-        includes = pkgs.lib.makeSearchPath "include" [
-          pkgs.glibc.dev
-        ];
-
         pre-commit-checks = pre-commit-hooks.lib.${system}.run {
           src = ./.;
           hooks = {
@@ -94,21 +87,15 @@
       in
       {
         devShells = {
-          default = pkgs.mkShell {
-            nativeBuildInputs = inputs;
+          default = pkgs.mkShell.override { stdenv = pkgs.clangStdenv; } {
+            nativeBuildInputs = inputs ++ pre-commit-checks.enabledPackages;
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib/";
             TENSORRT_LIBRARIES = "${tensorrt.lib}/lib";
             CUDA_INCLUDE_DIRS = "${cudatoolkit}/include";
             CUDA_LIBRARIES = "${cudatoolkit}/lib";
             LD_LIBRARY_PATH = libs;
             LIBRARY_PATH = libs;
-            CPLUS_INCLUDE_PATH = "${pkgs.gcc}/include/c++/${pkgs.gcc.version}:${pkgs.gcc}/include/c++/${pkgs.gcc.version}/${pkgs.stdenv.hostPlatform.config}:${includes}";
-            C_INCLUDE_PATH = includes;
-            shellHook = ''
-              export CC="clang"
-              export CXX="clang++"
-              ${pre-commit-checks.shellHook}
-            '';
+            shellHook = pre-commit-checks.shellHook;
 
           };
         };
