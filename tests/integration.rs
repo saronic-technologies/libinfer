@@ -28,8 +28,10 @@ fn f32_to_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn bytes_to_f32(v: &[u8]) -> Vec<f32> {
-    v.chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    v.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect()
 }
 
@@ -250,7 +252,7 @@ fn test_dynamic_batch_multiple() {
 
     let output = bytes_to_f32(&stream.clone_dtoh(&output_buf).expect("D2H failed"));
     assert_eq!(output.len(), 6);
-    for chunk in output.chunks_exact(2) {
+    for chunk in output.as_chunks::<2>().0 {
         assert_relative_eq!(chunk[0], 4.5, epsilon = 1e-3);
         assert_relative_eq!(chunk[1], 4.5, epsilon = 1e-3);
     }
