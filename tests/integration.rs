@@ -100,6 +100,22 @@ fn test_load_invalid_engine() {
 }
 
 #[test]
+fn test_load_dynamic_non_batch_dim() {
+    let ctx = cuda_ctx();
+    let _ = &ctx;
+    let path = test_dir().join("test_dynamic_feature.engine");
+    let options = Options {
+        path: path.to_string_lossy().to_string(),
+    };
+    let err = Engine::new(&options).err().expect("engine loaded");
+    assert!(
+        err.what().contains("dynamic non-batch dimension"),
+        "{}",
+        err.what()
+    );
+}
+
+#[test]
 fn test_wrong_num_inputs() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_multi_input.engine", &ctx);

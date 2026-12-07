@@ -30,6 +30,7 @@
         ]);
 
         inputs = with pkgs; [
+          python
           bacon
           cmake
           cmake-format
@@ -48,7 +49,6 @@
           spdlog
           fmt
           cxx-rs
-          python
         ];
 
         libs = pkgs.lib.makeLibraryPath (with pkgs; [

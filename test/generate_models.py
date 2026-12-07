@@ -8,6 +8,7 @@ deterministic and verifiable:
   test_multi_input.onnx  - two inputs (batch, 3) + (batch, 5), single output (batch, 2), dynamic batch
   test_mixed_batch.onnx  - inputs rows (n, 3) and index (m,) with independent batches,
                            outputs picked (m, 1) and doubled (n, 3)
+  test_dynamic_feature.onnx - input (batch, features) with a dynamic non-batch dimension
 
 Build TensorRT engines from these with trtexec:
 
@@ -21,6 +22,9 @@ Build TensorRT engines from these with trtexec:
   trtexec --onnx=test/test_mixed_batch.onnx --saveEngine=test/test_mixed_batch.engine \
           --minShapes=rows:1x3,index:1 --optShapes=rows:2x3,index:4 \
           --maxShapes=rows:4x3,index:8
+
+  trtexec --onnx=test/test_dynamic_feature.onnx --saveEngine=test/test_dynamic_feature.engine \
+          --minShapes=input:1x1 --optShapes=input:2x4 --maxShapes=input:4x8
 """
 
 from pathlib import Path
@@ -160,7 +164,24 @@ def make_mixed_batch_model():
     print(f"wrote {path}")
 
 
+def make_dynamic_feature_model():
+    """Relu over (batch, features) with both dimensions dynamic."""
+    graph = helper.make_graph(
+        [helper.make_node("Relu", ["input"], ["output"])],
+        "dynamic_feature",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, ["batch", "features"])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, ["batch", "features"])],
+    )
+
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    path = SCRIPT_DIR / "test_dynamic_feature.onnx"
+    onnx.save(model, str(path))
+    print(f"wrote {path}")
+
+
 if __name__ == "__main__":
     make_dynamic_model()
     make_multi_input_model()
     make_mixed_batch_model()
+    make_dynamic_feature_model()

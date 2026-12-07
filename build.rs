@@ -19,30 +19,6 @@ fn main() {
         .flag("-Wall")
         .define("SPDLOG_FMT_EXTERNAL", Some("1"));
 
-    builder.compiler("clang++");
-
-    if let Ok(cplus_include_path) = env::var("CPLUS_INCLUDE_PATH") {
-        for path in cplus_include_path.split(':') {
-            if !path.is_empty() {
-                builder.include(path);
-            }
-        }
-    }
-    if let Ok(c_include_path) = env::var("C_INCLUDE_PATH") {
-        for path in c_include_path.split(':') {
-            if !path.is_empty() {
-                builder.include(path);
-            }
-        }
-    }
-
-    let potential_paths = ["/usr/include", "/usr/local/include"];
-    for path in &potential_paths {
-        if std::path::Path::new(path).exists() {
-            builder.include(path);
-        }
-    }
-
     builder.compile("libinfer-bridge");
 
     println!("cargo:rustc-link-search={}", trt_libs);
@@ -53,4 +29,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/engine.cpp");
     println!("cargo:rerun-if-changed=src/engine.h");
+    println!("cargo:rerun-if-env-changed=TENSORRT_LIBRARIES");
+    println!("cargo:rerun-if-env-changed=CUDA_LIBRARIES");
+    println!("cargo:rerun-if-env-changed=CUDA_INCLUDE_DIRS");
 }

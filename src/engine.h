@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <memory>
+#include <optional>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 #include <string>
@@ -51,8 +52,8 @@ public:
 
 class Engine {
 public:
-  Engine(const Options &options);
-  ~Engine() = default;
+  explicit Engine(const Options &options);
+  ~Engine();
 
   void load();
 
@@ -78,10 +79,11 @@ public:
 private:
   struct TensorMetadata {
     std::string name;
-    nvinfer1::TensorIOMode ioMode;
-    nvinfer1::DataType dataType;
-    size_t dataTypeSize;
-    nvinfer1::Dims dims;
+    nvinfer1::TensorIOMode ioMode{};
+    nvinfer1::DataType dataType{};
+    TensorDataType dtype{};
+    size_t dataTypeSize = 0;
+    nvinfer1::Dims dims{};
     int32_t minBatch = 0;
     int32_t optBatch = 0;
     int32_t maxBatch = 0;
@@ -99,7 +101,9 @@ private:
   std::unique_ptr<nvinfer1::IRuntime> mRuntime;
   std::unique_ptr<nvinfer1::ICudaEngine> mEngine;
   std::unique_ptr<nvinfer1::IExecutionContext> mContext;
-  Logger mLogger;
+
+  cudaEvent_t mEnqueued = nullptr;
+  std::optional<cudaStream_t> mLastStream;
 
   const std::string kEnginePath;
 };

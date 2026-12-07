@@ -14,8 +14,8 @@
 using namespace nvinfer1;
 
 static Logger &getGlobalLogger() {
-  static Logger instance;
-  return instance;
+  static Logger *instance = new Logger();
+  return *instance;
 }
 
 static size_t getDataTypeSize(DataType dt) {
@@ -54,13 +54,6 @@ static void checkCudaErrorCode(cudaError_t code) {
         "CUDA operation failed with code: " + std::to_string(code) + "(" +
         cudaGetErrorName(code) + "), with message: " + cudaGetErrorString(code);
     throw std::runtime_error(errMsg);
-  }
-}
-
-template <typename T> static void resize(rust::Vec<T> &v, size_t len) {
-  v.reserve(len);
-  while (v.size() < len) {
-    v.push_back(T{});
   }
 }
 
@@ -117,7 +110,7 @@ Logger::Logger() {
   }
 }
 
-static void init_logger() {
+static void init_globals() {
   spdlog::set_pattern("%+", spdlog::pattern_time_type::utc);
   spdlog::set_default_logger(spdlog::stderr_color_mt("libinfer"));
 
@@ -133,6 +126,10 @@ static void init_logger() {
   } else {
     spdlog::set_level(spdlog::level::warn);
   }
+
+  if (!initLibNvInferPlugins(&getGlobalLogger(), "")) {
+    throw std::runtime_error("Failed to initialize TensorRT plugins");
+  }
 }
 
 static Dims inputProfileShape(const ICudaEngine &engine, const char *name,
@@ -146,27 +143,31 @@ static Dims inputProfileShape(const ICudaEngine &engine, const char *name,
 }
 
 Engine::Engine(const Options &options) : kEnginePath(options.path) {
-  static std::once_flag logger_init;
-  std::call_once(logger_init, init_logger);
+  static std::once_flag globals_init;
+  std::call_once(globals_init, init_globals);
+}
+
+Engine::~Engine() {
+  if (mEnqueued != nullptr) {
+    cudaEventDestroy(mEnqueued);
+  }
 }
 
 void Engine::load() {
-  initLibNvInferPlugins(&mLogger, "");
-
   std::ifstream file(kEnginePath, std::ios::binary | std::ios::ate);
   if (!file.is_open()) {
-    throw std::runtime_error("Could not open engine file");
+    throw std::runtime_error("Could not open engine file: " + kEnginePath);
   }
 
   std::streamsize size = file.tellg();
   file.seekg(0, std::ios::beg);
   if (file.fail()) {
-    throw std::runtime_error("Failed to seek in engine file");
+    throw std::runtime_error("Failed to seek in engine file: " + kEnginePath);
   }
 
   std::vector<char> buffer(size);
   if (!file.read(buffer.data(), size)) {
-    throw std::runtime_error("Unable to read engine file");
+    throw std::runtime_error("Unable to read engine file: " + kEnginePath);
   }
 
   mRuntime = std::unique_ptr<IRuntime>{createInferRuntime(getGlobalLogger())};
@@ -179,14 +180,18 @@ void Engine::load() {
   mEngine = std::unique_ptr<ICudaEngine>(
       mRuntime->deserializeCudaEngine(buffer.data(), buffer.size()));
   if (!mEngine) {
-    throw std::runtime_error("Engine deserialization failed");
+    throw std::runtime_error("Engine deserialization failed: " + kEnginePath);
   }
 
   mContext =
       std::unique_ptr<IExecutionContext>(mEngine->createExecutionContext());
   if (!mContext) {
-    throw std::runtime_error("Could not create execution context");
+    throw std::runtime_error("Could not create execution context: " +
+                             kEnginePath);
   }
+
+  checkCudaErrorCode(
+      cudaEventCreateWithFlags(&mEnqueued, cudaEventDisableTiming));
 
   mOutputLengths.clear();
   mTensorMetadata.clear();
@@ -202,8 +207,17 @@ void Engine::load() {
     metadata.name = std::string(tensorName);
     metadata.ioMode = tensorType;
     metadata.dataType = tensorDataType;
+    metadata.dtype = toTensorDataType(tensorDataType);
     metadata.dataTypeSize = getDataTypeSize(tensorDataType);
     metadata.dims = tensorShape;
+
+    for (int j = 1; j < tensorShape.nbDims; ++j) {
+      if (tensorShape.d[j] < 0) {
+        throw std::runtime_error("Tensor '" + metadata.name + "' in " +
+                                 kEnginePath +
+                                 " has a dynamic non-batch dimension");
+      }
+    }
 
     if (tensorType == TensorIOMode::kINPUT) {
       metadata.minBatch =
@@ -351,9 +365,14 @@ std::vector<uint32_t> Engine::enqueue(rust::Slice<const Input> inputs,
     outputBatches.push_back(static_cast<uint32_t>(shape.d[0]));
   }
 
+  if (mLastStream && *mLastStream != stream) {
+    checkCudaErrorCode(cudaStreamWaitEvent(stream, mEnqueued, 0));
+  }
   if (!mContext->enqueueV3(stream)) {
     throw std::runtime_error("Inference execution failed");
   }
+  checkCudaErrorCode(cudaEventRecord(mEnqueued, stream));
+  mLastStream = stream;
   return outputBatches;
 }
 
@@ -385,11 +404,10 @@ rust::Vec<TensorInfo> Engine::get_input_dims() const {
     if (meta.ioMode == TensorIOMode::kINPUT) {
       TensorInfo info{};
       info.name = meta.name;
-      resize(info.dims, 0);
       for (int j = 1; j < meta.dims.nbDims; ++j) {
         info.dims.push_back(static_cast<uint32_t>(meta.dims.d[j]));
       }
-      info.dtype = toTensorDataType(meta.dataType);
+      info.dtype = meta.dtype;
       info.batch.min = static_cast<uint32_t>(meta.minBatch);
       info.batch.opt = static_cast<uint32_t>(meta.optBatch);
       info.batch.max = static_cast<uint32_t>(meta.maxBatch);
@@ -405,11 +423,10 @@ rust::Vec<TensorInfo> Engine::get_output_dims() const {
     if (meta.ioMode == TensorIOMode::kOUTPUT) {
       TensorInfo info{};
       info.name = meta.name;
-      resize(info.dims, 0);
       for (int j = 1; j < meta.dims.nbDims; ++j) {
         info.dims.push_back(static_cast<uint32_t>(meta.dims.d[j]));
       }
-      info.dtype = toTensorDataType(meta.dataType);
+      info.dtype = meta.dtype;
       info.batch.min = static_cast<uint32_t>(meta.minBatch);
       info.batch.opt = static_cast<uint32_t>(meta.optBatch);
       info.batch.max = static_cast<uint32_t>(meta.maxBatch);

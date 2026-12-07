@@ -81,6 +81,9 @@ trtexec --onnx=test/test_multi_input.onnx --saveEngine=test/test_multi_input.eng
 trtexec --onnx=test/test_mixed_batch.onnx --saveEngine=test/test_mixed_batch.engine \
     --minShapes=rows:1x3,index:1 --optShapes=rows:2x3,index:4 \
     --maxShapes=rows:4x3,index:8
+
+trtexec --onnx=test/test_dynamic_feature.onnx --saveEngine=test/test_dynamic_feature.engine \
+    --minShapes=input:1x1 --optShapes=input:2x4 --maxShapes=input:4x8
 ```
 
 Then run:
