@@ -3,8 +3,11 @@
 #include <NvInferPlugin.h>
 #include <NvInferPluginUtils.h>
 #include <NvInferRuntimeBase.h>
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 
 #include "libinfer/src/lib.rs.h"
 
@@ -67,24 +70,68 @@ std::unique_ptr<Engine> load_engine(const Options &options) {
   return engine;
 }
 
+static bool isLogLevel(const std::string &s) {
+  return s == "off" || s == "error" || s == "warn" || s == "info" ||
+         s == "debug" || s == "trace";
+}
+
+// The RUST_LOG level for the libinfer target, lowercased. A libinfer
+// directive takes precedence over a bare global level, and a bare libinfer
+// directive means trace. Empty when neither is present.
+static std::string rustLogLevel() {
+  const char *env = getenv("RUST_LOG");
+  if (env == nullptr) {
+    return "";
+  }
+  std::string global;
+  std::string target;
+  std::stringstream spec(env);
+  std::string directive;
+  while (std::getline(spec, directive, ',')) {
+    std::transform(directive.begin(), directive.end(), directive.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    const auto eq = directive.find('=');
+    if (eq == std::string::npos) {
+      if (isLogLevel(directive)) {
+        global = directive;
+      } else if (directive == "libinfer") {
+        target = "trace";
+      }
+    } else if (directive.substr(0, eq) == "libinfer") {
+      target = directive.substr(eq + 1);
+    }
+  }
+  return target.empty() ? global : target;
+}
+
+Logger::Logger() {
+  const std::string level = rustLogLevel();
+  if (level == "off") {
+    reportableSeverity = Severity::kINTERNAL_ERROR;
+  } else if (level == "error") {
+    reportableSeverity = Severity::kERROR;
+  } else if (level == "info") {
+    reportableSeverity = Severity::kINFO;
+  } else if (level == "debug" || level == "trace") {
+    reportableSeverity = Severity::kVERBOSE;
+  }
+}
+
 static void init_logger() {
   spdlog::set_pattern("%+", spdlog::pattern_time_type::utc);
   spdlog::set_default_logger(spdlog::stderr_color_mt("libinfer"));
 
-  const char *rustLogLevel = getenv("RUST_LOG");
-  if (rustLogLevel == nullptr) {
-    spdlog::set_level(spdlog::level::warn);
+  const std::string level = rustLogLevel();
+  if (level == "off") {
+    spdlog::set_level(spdlog::level::off);
+  } else if (level == "error") {
+    spdlog::set_level(spdlog::level::err);
+  } else if (level == "info") {
+    spdlog::set_level(spdlog::level::info);
+  } else if (level == "debug" || level == "trace") {
+    spdlog::set_level(spdlog::level::debug);
   } else {
-    std::string level(rustLogLevel);
-    if (level == "error") {
-      spdlog::set_level(spdlog::level::err);
-    } else if (level == "warn") {
-      spdlog::set_level(spdlog::level::warn);
-    } else if (level == "info") {
-      spdlog::set_level(spdlog::level::info);
-    } else if (level == "debug" || level == "trace") {
-      spdlog::set_level(spdlog::level::debug);
-    }
+    spdlog::set_level(spdlog::level::warn);
   }
 }
 

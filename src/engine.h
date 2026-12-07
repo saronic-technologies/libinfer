@@ -18,25 +18,10 @@ enum class TensorDataType : uint8_t;
 
 class Logger : public nvinfer1::ILogger {
 public:
-  nvinfer1::ILogger::Severity reportableSeverity;
+  nvinfer1::ILogger::Severity reportableSeverity =
+      nvinfer1::ILogger::Severity::kWARNING;
 
-  explicit Logger() {
-    const char *rustLogLevel = getenv("RUST_LOG");
-    if (rustLogLevel == nullptr) {
-      reportableSeverity = nvinfer1::ILogger::Severity::kWARNING;
-    } else {
-      std::string level(rustLogLevel);
-      if (level == "error") {
-        reportableSeverity = nvinfer1::ILogger::Severity::kERROR;
-      } else if (level == "warn") {
-        reportableSeverity = nvinfer1::ILogger::Severity::kWARNING;
-      } else if (level == "info") {
-        reportableSeverity = nvinfer1::ILogger::Severity::kINFO;
-      } else if (level == "debug" || level == "trace") {
-        reportableSeverity = nvinfer1::ILogger::Severity::kVERBOSE;
-      }
-    }
-  }
+  explicit Logger();
 
   void log(nvinfer1::ILogger::Severity severity,
            const char *msg) noexcept override {
