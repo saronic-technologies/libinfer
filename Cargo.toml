@@ -36,6 +36,7 @@ tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 libc = "0.2"
 rand = "0.8.5"
+serial_test = "4.0.1"
 
 [package.metadata.docs.rs]
 features = ["doc-only"]

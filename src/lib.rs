@@ -95,6 +95,7 @@ mod ffi {
         plain_enqueues: u64,
         captures: u64,
         capture_failures: u64,
+        capture_disabled: bool,
         evictions: u64,
         cached_graphs: u64,
         capture_host_ns_total: u64,
@@ -151,18 +152,14 @@ pub use ffi::{
 };
 
 impl Options {
-    /// Create engine options.
-    ///
-    /// `cuda_graph_cache_size`:
-    /// - `None` — CUDA graphs disabled
-    /// - `Some(0)` — unlimited cache
-    /// - `Some(n)` — cache at most `n` graphs (LRU eviction)
+    /// `None` disables CUDA graphs, `Some(0)` allows an unlimited cache, and
+    /// `Some(n)` caches at most `n` graphs with LRU eviction.
     pub fn new(path: String, cuda_graph_cache_size: Option<u32>) -> Self {
         Self {
             path,
             cuda_graph_cache_size: match cuda_graph_cache_size {
                 None => -1,
-                Some(n) => n as i32,
+                Some(n) => n.min(i32::MAX as u32) as i32,
             },
         }
     }
@@ -221,7 +218,8 @@ impl Engine {
     }
 
     /// Enqueue inference and return immediately. Returns the leading
-    /// dimension of each output.
+    /// dimension of each output. With CUDA graphs enabled, a cache miss
+    /// blocks until the stream is idle.
     pub fn infer_async(
         &mut self,
         inputs: &[Input],
@@ -255,9 +253,6 @@ impl Engine {
         self.inner.get_num_outputs()
     }
 
-    /// Number of user-owned non-blocking auxiliary streams handed to
-    /// TensorRT. Zero when the engine does not fan out onto aux streams,
-    /// in which case CUDA graph capture is unaffected by them.
     pub fn get_num_aux_streams(&self) -> usize {
         self.inner.get_num_aux_streams()
     }

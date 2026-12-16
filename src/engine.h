@@ -75,8 +75,6 @@ public:
   uint32_t get_output_len() const;
   size_t get_num_inputs() const;
   size_t get_num_outputs() const;
-  // Number of user-owned non-blocking auxiliary streams handed to
-  // TensorRT. Zero when the engine does not fan out.
   size_t get_num_aux_streams() const;
   EngineMemory get_memory_breakdown() const;
   EngineStats get_stats() const;
@@ -106,7 +104,7 @@ private:
   bool enqueueV3(cudaStream_t stream);
   void enqueueOrThrow(const std::vector<uint32_t> &batches,
                       cudaStream_t stream);
-  bool capture(rust::Slice<const Input> inputs,
+  void capture(rust::Slice<const Input> inputs,
                rust::Slice<const uint64_t> outputs,
                const std::vector<uint32_t> &batches, cudaStream_t stream);
   void recordFailure(FailureSite site, cudaError_t code);
@@ -147,6 +145,7 @@ private:
   uint64_t mPlainEnqueues = 0;
   uint64_t mCaptures = 0;
   uint64_t mCaptureFailures = 0;
+  uint32_t mConsecutiveCaptureFailures = 0;
   uint64_t mEvictions = 0;
   uint64_t mCaptureHostNsTotal = 0;
   uint64_t mCaptureHostNsMax = 0;

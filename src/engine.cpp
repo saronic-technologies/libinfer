@@ -146,6 +146,14 @@ static Dims inputProfileShape(const ICudaEngine &engine, const char *name,
   return shape;
 }
 
+constexpr uint32_t kMaxConsecutiveCaptureFailures = 3;
+
+static bool streamIsCapturing(cudaStream_t stream) {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  checkCudaErrorCode(cudaStreamIsCapturing(stream, &status));
+  return status != cudaStreamCaptureStatusNone;
+}
+
 static std::string describeBatches(const std::vector<uint32_t> &batches) {
   std::string out;
   for (size_t i = 0; i < batches.size(); ++i) {
@@ -450,7 +458,7 @@ std::vector<uint32_t> Engine::enqueue(rust::Slice<const Input> inputs,
     batches.push_back(input.batch);
   }
 
-  if (mCudaGraphCacheSize >= 0) {
+  if (mCudaGraphCacheSize >= 0 && !streamIsCapturing(stream)) {
     for (auto &entry : mGraphCache) {
       if (entry.matches(inputs, outputs)) {
         entry.lastUsed = ++mGraphCacheTick;
@@ -465,50 +473,40 @@ std::vector<uint32_t> Engine::enqueue(rust::Slice<const Input> inputs,
       }
     }
 
-    if (capture(inputs, outputs, batches, stream)) {
-      mGraphLaunches++;
+    if (stream != nullptr && stream != cudaStreamLegacy &&
+        mConsecutiveCaptureFailures < kMaxConsecutiveCaptureFailures) {
+      capture(inputs, outputs, batches, stream);
       return outputBatches;
     }
   }
 
-  if (batches != mLastEnqueuedBatches) {
-    mShapeChanges++;
-  }
   enqueueOrThrow(batches, stream);
-  mPlainEnqueues++;
   return outputBatches;
 }
 
 void Engine::enqueueOrThrow(const std::vector<uint32_t> &batches,
                             cudaStream_t stream) {
+  if (batches != mLastEnqueuedBatches) {
+    mShapeChanges++;
+  }
   mLastEnqueuedBatches = batches;
   if (!enqueueV3(stream)) {
     recordFailure(FailureSite::Enqueue, cudaGetLastError());
     throw std::runtime_error("Inference execution failed");
   }
+  mPlainEnqueues++;
 }
 
-bool Engine::capture(rust::Slice<const Input> inputs,
+void Engine::capture(rust::Slice<const Input> inputs,
                      rust::Slice<const uint64_t> outputs,
                      const std::vector<uint32_t> &batches,
                      cudaStream_t stream) {
   const auto started = std::chrono::steady_clock::now();
 
-  if (mCudaGraphCacheSize > 0 &&
-      mGraphCache.size() >= static_cast<size_t>(mCudaGraphCacheSize)) {
-    auto lru = std::min_element(
-        mGraphCache.begin(), mGraphCache.end(),
-        [](const auto &a, const auto &b) { return a.lastUsed < b.lastUsed; });
-    spdlog::info("Evicting CUDA graph for batches={}",
-                 describeBatches(lru->inputBatches));
-    cudaGraphExecDestroy(lru->exec);
-    mGraphCache.erase(lru);
-    mEvictions++;
-  }
-
   // Warm-up: flush deferred shape updates before capturing. TRT does
   // CPU-side shape work on the first enqueueV3 after a shape change.
   // Capturing that is unsafe.
+  // The warm-up output is this call's result, so the new graph is not launched.
   enqueueOrThrow(batches, stream);
   const cudaError_t syncStatus = cudaStreamSynchronize(stream);
   if (syncStatus != cudaSuccess) {
@@ -547,15 +545,33 @@ bool Engine::capture(rust::Slice<const Input> inputs,
   mCaptureHostNsMax = std::max(mCaptureHostNsMax, elapsed);
 
   // A failed capture leaves its error latched on this thread, where the next
-  // runtime launch would report it as its own. Clear it, run this inference
-  // without a graph, and capture again on the next miss.
+  // runtime launch would report it as its own. Clear it. The warm-up already
+  // produced this call's result, and the next miss captures again.
   cudaGetLastError();
   if (failed) {
     mCaptureFailures++;
+    mConsecutiveCaptureFailures++;
     recordFailure(FailureSite::Capture, status);
     spdlog::warn("CUDA graph capture failed for batches={}: {}",
                  describeBatches(batches), cudaGetErrorName(status));
-    return false;
+    if (mConsecutiveCaptureFailures == kMaxConsecutiveCaptureFailures) {
+      spdlog::warn("Stopping CUDA graph capture after {} consecutive failures",
+                   kMaxConsecutiveCaptureFailures);
+    }
+    return;
+  }
+  mConsecutiveCaptureFailures = 0;
+
+  if (mCudaGraphCacheSize > 0 &&
+      mGraphCache.size() >= static_cast<size_t>(mCudaGraphCacheSize)) {
+    auto lru = std::min_element(
+        mGraphCache.begin(), mGraphCache.end(),
+        [](const auto &a, const auto &b) { return a.lastUsed < b.lastUsed; });
+    spdlog::debug("Evicting CUDA graph for batches={}",
+                  describeBatches(lru->inputBatches));
+    cudaGraphExecDestroy(lru->exec);
+    mGraphCache.erase(lru);
+    mEvictions++;
   }
 
   CachedGraph cached;
@@ -567,14 +583,6 @@ bool Engine::capture(rust::Slice<const Input> inputs,
   cached.outputPtrs.assign(outputs.begin(), outputs.end());
   cached.lastUsed = ++mGraphCacheTick;
   mGraphCache.push_back(std::move(cached));
-
-  status = cudaGraphLaunch(graphExec, stream);
-  if (status != cudaSuccess) {
-    cudaGetLastError();
-    recordFailure(FailureSite::GraphLaunch, status);
-    checkCudaErrorCode(status);
-  }
-  return true;
 }
 
 void Engine::recordFailure(FailureSite site, cudaError_t code) {
@@ -594,6 +602,8 @@ EngineStats Engine::get_stats() const {
   stats.plain_enqueues = mPlainEnqueues;
   stats.captures = mCaptures;
   stats.capture_failures = mCaptureFailures;
+  stats.capture_disabled =
+      mConsecutiveCaptureFailures >= kMaxConsecutiveCaptureFailures;
   stats.evictions = mEvictions;
   stats.cached_graphs = mGraphCache.size();
   stats.capture_host_ns_total = mCaptureHostNsTotal;
