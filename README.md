@@ -30,9 +30,7 @@ use libinfer::{Engine, Input, Options};
 // Set the CUDA device before loading the engine
 let ctx = CudaContext::new(0).expect("failed to create CUDA context");
 
-let options = Options {
-    path: "model.engine".into(),
-};
+let options = Options::new("model.engine".into(), None);
 let mut engine = Engine::new(&options).unwrap();
 
 // Query tensor metadata
@@ -62,6 +60,14 @@ Inputs and output pointers must match the order returned by `get_input_dims()` /
 cargo run --example basic -- --path /path/to/model.engine
 cargo run --example benchmark -- --path /path/to/model.engine
 cargo run --example dynamic -- --path /path/to/model.engine
+cargo run --release --example bench_cuda_graphs -- --path test/bench_deep_mlp.engine
+```
+
+`bench_cuda_graphs` runs the deep MLP written by `test/generate_models.py`. Build its engine with:
+
+```bash
+trtexec --onnx=test/bench_deep_mlp.onnx --saveEngine=test/bench_deep_mlp.engine \
+    --minShapes=input:1x512 --optShapes=input:16x512 --maxShapes=input:64x512
 ```
 
 ## Testing
@@ -95,7 +101,6 @@ cargo test
 - The caller must ensure the CUDA context outlives the engine, particularly when cudarc's event tracking is disabled.
 - Only the batch dimension is dynamic. Non-batch dynamic shapes are yet not supported.
 - Engine files are not portable across TensorRT versions or GPU architectures. Rebuild from ONNX for each target.
-- CUDA graphs are not yet supported.
 
 ## Credits
 
