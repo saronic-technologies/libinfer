@@ -12,10 +12,12 @@
 #include "rust/cxx.h"
 
 struct EngineMemory;
+struct EngineStats;
 struct Input;
 struct Options;
 struct TensorInfo;
 enum class TensorDataType : uint8_t;
+enum class FailureSite : uint8_t;
 
 class Logger : public nvinfer1::ILogger {
 public:
@@ -52,7 +54,7 @@ public:
 class Engine {
 public:
   Engine(const Options &options);
-  ~Engine() = default;
+  ~Engine();
 
   void load();
 
@@ -73,7 +75,9 @@ public:
   uint32_t get_output_len() const;
   size_t get_num_inputs() const;
   size_t get_num_outputs() const;
+  size_t get_num_aux_streams() const;
   EngineMemory get_memory_breakdown() const;
+  EngineStats get_stats() const;
 
 private:
   struct TensorMetadata {
@@ -93,6 +97,18 @@ private:
                                 rust::Slice<const uint64_t> outputs,
                                 cudaStream_t stream);
 
+  // Replaces TensorRT's internal auxiliary streams with non-blocking
+  // streams we own. Must run before any enqueue.
+  void install_aux_streams();
+
+  bool enqueueV3(cudaStream_t stream);
+  void enqueueOrThrow(const std::vector<uint32_t> &batches,
+                      cudaStream_t stream);
+  void capture(rust::Slice<const Input> inputs,
+               rust::Slice<const uint64_t> outputs,
+               const std::vector<uint32_t> &batches, cudaStream_t stream);
+  void recordFailure(FailureSite site, cudaError_t code);
+
   std::vector<TensorMetadata> mTensorMetadata;
   std::vector<uint32_t> mOutputLengths;
 
@@ -102,6 +118,41 @@ private:
   Logger mLogger;
 
   const std::string kEnginePath;
+  int32_t mCudaGraphCacheSize; // <0 disabled, 0 unlimited, >0 max entries
+
+  struct CachedGraph {
+    cudaGraphExec_t exec;
+    std::vector<uint64_t> inputPtrs;
+    std::vector<uint32_t> inputBatches;
+    std::vector<uint64_t> outputPtrs;
+    uint64_t lastUsed;
+
+    bool matches(rust::Slice<const Input> inputs,
+                 rust::Slice<const uint64_t> outputs) const;
+  };
+
+  std::vector<CachedGraph> mGraphCache;
+  uint64_t mGraphCacheTick = 0;
+  std::vector<uint32_t> mLastEnqueuedBatches;
+
+  struct FailureCount {
+    FailureSite site;
+    int32_t cudaError;
+    uint64_t count;
+  };
+
+  uint64_t mGraphLaunches = 0;
+  uint64_t mPlainEnqueues = 0;
+  uint64_t mCaptures = 0;
+  uint64_t mCaptureFailures = 0;
+  uint32_t mConsecutiveCaptureFailures = 0;
+  uint64_t mEvictions = 0;
+  uint64_t mCaptureHostNsTotal = 0;
+  uint64_t mCaptureHostNsMax = 0;
+  uint64_t mShapeChanges = 0;
+  std::vector<FailureCount> mFailures;
+
+  std::vector<cudaStream_t> mAuxStreams;
 };
 
 std::unique_ptr<Engine> load_engine(const Options &options);

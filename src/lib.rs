@@ -40,6 +40,9 @@ mod ffi {
     #[derive(Debug, Clone)]
     struct Options {
         path: String,
+        /// Enable CUDA graph capture/replay. Negative = disabled, 0 = unlimited,
+        /// positive = max number of cached graphs (LRU eviction).
+        cuda_graph_cache_size: i32,
     }
 
     /// Per-engine device memory breakdown.
@@ -69,6 +72,40 @@ mod ffi {
         streaming_scratch: u64,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FailureSite {
+        Enqueue,
+        Capture,
+        GraphLaunch,
+    }
+
+    /// A failure count keyed by where it happened and the CUDA error it
+    /// raised. `cuda_error` is 0 when TensorRT failed without a CUDA error.
+    #[derive(Debug, Clone, Copy)]
+    struct EnqueueFailure {
+        site: FailureSite,
+        cuda_error: i32,
+        count: u64,
+    }
+
+    /// Cumulative since the engine was loaded, except `cached_graphs`.
+    #[derive(Debug, Clone)]
+    struct EngineStats {
+        graph_launches: u64,
+        plain_enqueues: u64,
+        captures: u64,
+        capture_failures: u64,
+        capture_disabled: bool,
+        evictions: u64,
+        cached_graphs: u64,
+        capture_host_ns_total: u64,
+        capture_host_ns_max: u64,
+        /// Plain enqueues whose input batches differ from the previous
+        /// enqueue, each of which costs TensorRT host-side shape work.
+        shape_changes: u64,
+        failures: Vec<EnqueueFailure>,
+    }
+
     unsafe extern "C++" {
         include!("libinfer/src/engine.h");
 
@@ -81,7 +118,9 @@ mod ffi {
         fn get_output_len(self: &Engine) -> u32;
         fn get_num_inputs(self: &Engine) -> usize;
         fn get_num_outputs(self: &Engine) -> usize;
+        fn get_num_aux_streams(self: &Engine) -> usize;
         fn get_memory_breakdown(self: &Engine) -> EngineMemory;
+        fn get_stats(self: &Engine) -> EngineStats;
 
         /// # Safety
         ///
@@ -107,7 +146,24 @@ mod ffi {
     }
 }
 
-pub use ffi::{BatchDims, EngineMemory, Input, Options, TensorDataType, TensorInfo};
+pub use ffi::{
+    BatchDims, EngineMemory, EngineStats, EnqueueFailure, FailureSite, Input, Options,
+    TensorDataType, TensorInfo,
+};
+
+impl Options {
+    /// `None` disables CUDA graphs, `Some(0)` allows an unlimited cache, and
+    /// `Some(n)` caches at most `n` graphs with LRU eviction.
+    pub fn new(path: String, cuda_graph_cache_size: Option<u32>) -> Self {
+        Self {
+            path,
+            cuda_graph_cache_size: match cuda_graph_cache_size {
+                None => -1,
+                Some(n) => n.min(i32::MAX as u32) as i32,
+            },
+        }
+    }
+}
 
 impl TensorDataType {
     /// Size in bytes of a single element of this type.
@@ -162,7 +218,8 @@ impl Engine {
     }
 
     /// Enqueue inference and return immediately. Returns the leading
-    /// dimension of each output.
+    /// dimension of each output. With CUDA graphs enabled, a cache miss
+    /// blocks until the stream is idle.
     pub fn infer_async(
         &mut self,
         inputs: &[Input],
@@ -196,6 +253,10 @@ impl Engine {
         self.inner.get_num_outputs()
     }
 
+    pub fn get_num_aux_streams(&self) -> usize {
+        self.inner.get_num_aux_streams()
+    }
+
     /// Output length (elements) of the first output tensor.
     pub fn get_output_len(&self) -> u32 {
         self.inner.get_output_len()
@@ -204,6 +265,10 @@ impl Engine {
     /// Device memory breakdown for this engine.
     pub fn memory(&self) -> EngineMemory {
         self.inner.get_memory_breakdown()
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        self.inner.get_stats()
     }
 }
 

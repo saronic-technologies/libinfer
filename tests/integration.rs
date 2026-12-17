@@ -1,7 +1,11 @@
 use approx::assert_relative_eq;
+use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
 use cudarc::driver::{CudaContext, DevicePtr, DevicePtrMut};
 use libinfer::{BatchDims, Engine, Input, Options, TensorDataType};
+use serial_test::{parallel, serial};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 use std::sync::Arc;
 
 fn test_dir() -> PathBuf {
@@ -17,9 +21,7 @@ fn cuda_ctx() -> Arc<CudaContext> {
 fn load_engine(name: &str, ctx: &Arc<CudaContext>) -> Engine {
     let _ = ctx; // ensure CUDA context is current
     let path = test_dir().join(name);
-    let options = Options {
-        path: path.to_string_lossy().to_string(),
-    };
+    let options = Options::new(path.to_string_lossy().to_string(), None);
     Engine::new(&options).expect("failed to load engine")
 }
 
@@ -42,6 +44,7 @@ fn bytes_to_f32(v: &[u8]) -> Vec<f32> {
 // --- Shared logger ---
 
 #[test]
+#[parallel]
 fn test_multiple_engines_no_duplicate_logger_warning() {
     use std::io::Read;
     use std::os::unix::io::FromRawFd;
@@ -79,27 +82,26 @@ fn test_multiple_engines_no_duplicate_logger_warning() {
 // --- Error handling ---
 
 #[test]
+#[parallel]
 fn test_load_nonexistent_path() {
     let ctx = cuda_ctx();
     let _ = &ctx;
-    let options = Options {
-        path: "/nonexistent/path/model.engine".to_string(),
-    };
+    let options = Options::new("/nonexistent/path/model.engine".to_string(), None);
     assert!(Engine::new(&options).is_err());
 }
 
 #[test]
+#[parallel]
 fn test_load_invalid_engine() {
     let ctx = cuda_ctx();
     let _ = &ctx;
     let path = test_dir().join("test_dynamic.onnx"); // valid file, not a TRT engine
-    let options = Options {
-        path: path.to_string_lossy().to_string(),
-    };
+    let options = Options::new(path.to_string_lossy().to_string(), None);
     assert!(Engine::new(&options).is_err());
 }
 
 #[test]
+#[parallel]
 fn test_wrong_num_inputs() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_multi_input.engine", &ctx);
@@ -117,6 +119,7 @@ fn test_wrong_num_inputs() {
 }
 
 #[test]
+#[parallel]
 fn test_wrong_num_outputs() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_dynamic.engine", &ctx);
@@ -136,6 +139,7 @@ fn test_wrong_num_outputs() {
 }
 
 #[test]
+#[parallel]
 fn test_batch_size_below_min() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_dynamic.engine", &ctx);
@@ -153,6 +157,7 @@ fn test_batch_size_below_min() {
 }
 
 #[test]
+#[parallel]
 fn test_batch_size_above_max() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_dynamic.engine", &ctx);
@@ -175,6 +180,7 @@ fn test_batch_size_above_max() {
 // input [1,2,3,4] -> matmul [4,5] -> add [4.5, 4.5] -> relu [4.5, 4.5]
 
 #[test]
+#[parallel]
 fn test_dynamic_batch_dims() {
     let ctx = cuda_ctx();
     let engine = load_engine("test_dynamic.engine", &ctx);
@@ -215,6 +221,7 @@ fn test_dynamic_batch_dims() {
 }
 
 #[test]
+#[parallel]
 fn test_dynamic_batch_single() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_dynamic.engine", &ctx);
@@ -239,6 +246,7 @@ fn test_dynamic_batch_single() {
 }
 
 #[test]
+#[parallel]
 fn test_dynamic_batch_multiple() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_dynamic.engine", &ctx);
@@ -272,6 +280,7 @@ fn test_dynamic_batch_multiple() {
 // input_a=[1,2,3], input_b=[1,1,1,1,1] -> output=[6, 5]
 
 #[test]
+#[parallel]
 fn test_multi_input_metadata() {
     let ctx = cuda_ctx();
     let engine = load_engine("test_multi_input.engine", &ctx);
@@ -315,6 +324,7 @@ fn test_multi_input_metadata() {
 }
 
 #[test]
+#[parallel]
 fn test_multi_input_inference() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_multi_input.engine", &ctx);
@@ -343,6 +353,7 @@ fn test_multi_input_inference() {
 }
 
 #[test]
+#[parallel]
 fn test_multi_input_batch() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_multi_input.engine", &ctx);
@@ -386,6 +397,7 @@ fn i64_to_bytes(v: &[i64]) -> Vec<u8> {
 }
 
 #[test]
+#[parallel]
 fn test_mixed_batch_metadata() {
     let ctx = cuda_ctx();
     let engine = load_engine("test_mixed_batch.engine", &ctx);
@@ -433,6 +445,7 @@ fn test_mixed_batch_metadata() {
 }
 
 #[test]
+#[parallel]
 fn test_mixed_batch_inference() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_mixed_batch.engine", &ctx);
@@ -467,6 +480,7 @@ fn test_mixed_batch_inference() {
 }
 
 #[test]
+#[parallel]
 fn test_mixed_batch_checks_each_input_range() {
     let ctx = cuda_ctx();
     let mut engine = load_engine("test_mixed_batch.engine", &ctx);
@@ -489,4 +503,528 @@ fn test_mixed_batch_checks_each_input_range() {
     assert!(engine
         .infer(&[bind(rp, 1), bind(ip, 9)], &outs, stream.cu_stream())
         .is_err());
+}
+
+// --- CUDA graph tests ---
+// These tests prove that graph replay produces bit-identical results to
+// the normal enqueueV3 path, and that pointer changes trigger recapture
+// rather than silently writing to stale addresses.
+
+fn load_engine_with_graphs(name: &str) -> Engine {
+    let path = test_dir().join(name);
+    let options = Options::new(path.to_string_lossy().to_string(), Some(0));
+    Engine::new(&options).expect("failed to load engine")
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_matches_baseline() {
+    let ctx = cuda_ctx();
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let input = f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]);
+    let input_buf = stream.clone_htod(&input).expect("H2D failed");
+
+    // Baseline: no graphs
+    let mut baseline_engine = load_engine("test_dynamic.engine", &ctx);
+    let mut baseline_out = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    {
+        let (ip, _) = input_buf.device_ptr(&stream);
+        let (op, _) = baseline_out.device_ptr_mut(&stream);
+        baseline_engine
+            .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
+            .expect("baseline inference failed");
+    }
+    let baseline = bytes_to_f32(&stream.clone_dtoh(&baseline_out).expect("D2H failed"));
+
+    // Graph path: capture pass then replay pass
+    let mut graph_engine = load_engine_with_graphs("test_dynamic.engine");
+    let mut graph_out = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    let (ip, _) = input_buf.device_ptr(&stream);
+    let (op, _) = graph_out.device_ptr_mut(&stream);
+
+    for pass in ["capture", "replay"] {
+        stream.memset_zeros(&mut graph_out).expect("memset failed");
+        graph_engine
+            .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
+            .unwrap_or_else(|e| panic!("{pass} failed: {e}"));
+
+        let result = bytes_to_f32(&stream.clone_dtoh(&graph_out).expect("D2H failed"));
+        assert_eq!(
+            result, baseline,
+            "graph {pass} output differs from baseline: {result:?} vs {baseline:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_matches_baseline_batched() {
+    let ctx = cuda_ctx();
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let single = [1.0f32, 2.0, 3.0, 4.0];
+    let input = f32_to_bytes(&single.repeat(3));
+    let input_buf = stream.clone_htod(&input).expect("H2D failed");
+
+    let mut baseline_engine = load_engine("test_dynamic.engine", &ctx);
+    let mut baseline_out = stream.alloc_zeros::<u8>(3 * 2 * 4).expect("alloc failed");
+    {
+        let (ip, _) = input_buf.device_ptr(&stream);
+        let (op, _) = baseline_out.device_ptr_mut(&stream);
+        baseline_engine
+            .infer(&[bind(ip, 3)], &[op], stream.cu_stream())
+            .expect("baseline failed");
+    }
+    let baseline = bytes_to_f32(&stream.clone_dtoh(&baseline_out).expect("D2H failed"));
+
+    let mut graph_engine = load_engine_with_graphs("test_dynamic.engine");
+    let mut graph_out = stream.alloc_zeros::<u8>(3 * 2 * 4).expect("alloc failed");
+    let (ip, _) = input_buf.device_ptr(&stream);
+    let (op, _) = graph_out.device_ptr_mut(&stream);
+
+    for pass in ["capture", "replay"] {
+        stream.memset_zeros(&mut graph_out).expect("memset failed");
+        graph_engine
+            .infer(&[bind(ip, 3)], &[op], stream.cu_stream())
+            .unwrap_or_else(|e| panic!("{pass} failed: {e}"));
+
+        let result = bytes_to_f32(&stream.clone_dtoh(&graph_out).expect("D2H failed"));
+        assert_eq!(
+            result, baseline,
+            "graph {pass} (batch=3) differs from baseline: {result:?} vs {baseline:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_multiple_batch_sizes() {
+    let ctx = cuda_ctx();
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let single = [1.0f32, 2.0, 3.0, 4.0];
+    let input = f32_to_bytes(&single.repeat(8));
+    let input_buf = stream.clone_htod(&input).expect("H2D failed");
+
+    // Collect baselines for each batch size
+    let mut baseline_engine = load_engine("test_dynamic.engine", &ctx);
+    let mut baseline_out = stream.alloc_zeros::<u8>(8 * 2 * 4).expect("alloc failed");
+    let (ip, _) = input_buf.device_ptr(&stream);
+    let (bop, _) = baseline_out.device_ptr_mut(&stream);
+
+    let mut baselines = HashMap::new();
+    for &bs in &[1u32, 4, 8] {
+        baseline_engine
+            .infer(&[bind(ip, bs)], &[bop], stream.cu_stream())
+            .expect("baseline failed");
+        let out = bytes_to_f32(&stream.clone_dtoh(&baseline_out).expect("D2H failed"));
+        baselines.insert(bs, out[..bs as usize * 2].to_vec());
+    }
+
+    // Graph engine: first pass captures, second replays
+    let mut graph_engine = load_engine_with_graphs("test_dynamic.engine");
+    let mut graph_out = stream.alloc_zeros::<u8>(8 * 2 * 4).expect("alloc failed");
+    let (gop, _) = graph_out.device_ptr_mut(&stream);
+
+    for &bs in &[1u32, 4, 8, 1, 4, 8] {
+        graph_engine
+            .infer(&[bind(ip, bs)], &[gop], stream.cu_stream())
+            .unwrap_or_else(|e| panic!("batch_size={bs} failed: {e}"));
+
+        let result = bytes_to_f32(&stream.clone_dtoh(&graph_out).expect("D2H failed"));
+        let result = &result[..bs as usize * 2];
+        let expected = &baselines[&bs];
+        assert_eq!(
+            result,
+            expected.as_slice(),
+            "batch_size={bs} graph output differs from baseline"
+        );
+    }
+}
+
+fn run_batches(engine: &mut Engine, ctx: &Arc<CudaContext>, batches: &[u32]) {
+    let stream = ctx.new_stream().expect("failed to create stream");
+    let input_buf = stream.alloc_zeros::<u8>(8 * 4 * 4).expect("alloc failed");
+    let mut out_buf = stream.alloc_zeros::<u8>(8 * 2 * 4).expect("alloc failed");
+    let (ip, _) = input_buf.device_ptr(&stream);
+    let (op, _) = out_buf.device_ptr_mut(&stream);
+    for &bs in batches {
+        engine
+            .infer(&[bind(ip, bs)], &[op], stream.cu_stream())
+            .unwrap_or_else(|e| panic!("batch_size={bs} failed: {e}"));
+    }
+}
+
+#[test]
+#[serial]
+fn test_stats_count_graph_cache_activity() {
+    let ctx = cuda_ctx();
+    let path = test_dir().join("test_dynamic.engine");
+    let mut engine = Engine::new(&Options::new(path.to_string_lossy().to_string(), Some(1)))
+        .expect("failed to load engine");
+
+    run_batches(&mut engine, &ctx, &[1, 1, 4, 1]);
+
+    let stats = engine.stats();
+    assert_eq!(stats.graph_launches, 1);
+    assert_eq!(stats.plain_enqueues, 3);
+    assert_eq!(stats.captures, 3);
+    assert_eq!(stats.capture_failures, 0);
+    assert_eq!(stats.evictions, 2);
+    assert_eq!(stats.cached_graphs, 1);
+    assert!(stats.capture_host_ns_max > 0);
+    assert!(stats.capture_host_ns_total >= stats.capture_host_ns_max);
+    assert!(stats.failures.is_empty());
+}
+
+#[test]
+#[parallel]
+fn test_stats_count_plain_shape_changes() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine("test_dynamic.engine", &ctx);
+
+    run_batches(&mut engine, &ctx, &[1, 1, 4, 4, 1]);
+
+    let stats = engine.stats();
+    assert_eq!(stats.plain_enqueues, 5);
+    assert_eq!(stats.shape_changes, 3);
+    assert_eq!(stats.graph_launches, 0);
+    assert_eq!(stats.captures, 0);
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_pointer_invalidation() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine_with_graphs("test_dynamic.engine");
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let input_data = f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]);
+
+    // First allocation captures a graph targeting buf1
+    let input_buf1 = stream.clone_htod(&input_data).expect("H2D failed");
+    let mut output_buf1 = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    {
+        let (ip, _) = input_buf1.device_ptr(&stream);
+        let (op, _) = output_buf1.device_ptr_mut(&stream);
+        engine
+            .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
+            .expect("capture failed");
+    }
+
+    // Second allocation lands at different device addresses
+    let input_buf2 = stream.clone_htod(&input_data).expect("H2D failed");
+    let mut output_buf2 = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+
+    // Verify output_buf2 starts at zero (so a stale graph would be caught)
+    let zeros = bytes_to_f32(&stream.clone_dtoh(&output_buf2).expect("D2H failed"));
+    assert_eq!(zeros, vec![0.0, 0.0], "output_buf2 should start zeroed");
+
+    {
+        let (ip, _) = input_buf2.device_ptr(&stream);
+        let (op, _) = output_buf2.device_ptr_mut(&stream);
+        engine
+            .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
+            .expect("recapture failed");
+    }
+
+    // If recapture happened, output_buf2 has the correct result.
+    // If it didn't, the graph wrote to output_buf1 and buf2 is still zero.
+    let result = bytes_to_f32(&stream.clone_dtoh(&output_buf2).expect("D2H failed"));
+    assert_relative_eq!(result[0], 4.5, epsilon = 1e-3);
+    assert_relative_eq!(result[1], 4.5, epsilon = 1e-3);
+
+    stream.memset_zeros(&mut output_buf2).expect("memset failed");
+    {
+        let (ip, _) = input_buf2.device_ptr(&stream);
+        let (op, _) = output_buf2.device_ptr_mut(&stream);
+        engine
+            .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
+            .expect("replay failed");
+    }
+    assert_eq!(engine.stats().graph_launches, 1);
+    let result = bytes_to_f32(&stream.clone_dtoh(&output_buf2).expect("D2H failed"));
+    assert_relative_eq!(result[0], 4.5, epsilon = 1e-3);
+    assert_relative_eq!(result[1], 4.5, epsilon = 1e-3);
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_skips_capture_on_legacy_stream() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine_with_graphs("test_dynamic.engine");
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let input_buf = stream
+        .clone_htod(&f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]))
+        .expect("H2D failed");
+    let mut output_buf = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    stream.synchronize().expect("sync failed");
+
+    for _ in 0..2 {
+        let (ip, _) = input_buf.device_ptr(&stream);
+        let (op, _) = output_buf.device_ptr_mut(&stream);
+        engine
+            .infer(&[bind(ip, 1)], &[op], null_mut())
+            .expect("legacy stream inference failed");
+    }
+
+    let stats = engine.stats();
+    assert_eq!(stats.captures, 0);
+    assert_eq!(stats.plain_enqueues, 2);
+    assert!(!stats.capture_disabled);
+    let result = bytes_to_f32(&stream.clone_dtoh(&output_buf).expect("D2H failed"));
+    assert_relative_eq!(result[0], 4.5, epsilon = 1e-3);
+    assert_relative_eq!(result[1], 4.5, epsilon = 1e-3);
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_inside_caller_capture() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine_with_graphs("test_dynamic.engine");
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let input_buf = stream
+        .clone_htod(&f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]))
+        .expect("H2D failed");
+    let mut output_buf = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    let (ip, _) = input_buf.device_ptr(&stream);
+    let (op, _) = output_buf.device_ptr_mut(&stream);
+
+    engine
+        .infer(&[bind(ip, 1)], &[op], stream.cu_stream())
+        .expect("warm inference failed");
+    stream.memset_zeros(&mut output_buf).expect("memset failed");
+    stream.synchronize().expect("sync failed");
+    let launches_before = engine.stats().graph_launches;
+
+    stream
+        .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .expect("begin capture failed");
+    engine
+        .infer_async(&[bind(ip, 1)], &[op], stream.cu_stream())
+        .expect("inference inside caller capture failed");
+    let graph = stream
+        .end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+        .expect("end capture failed")
+        .expect("caller capture produced no graph");
+
+    assert_eq!(engine.stats().graph_launches, launches_before);
+    let zeros = bytes_to_f32(&stream.clone_dtoh(&output_buf).expect("D2H failed"));
+    assert_eq!(zeros, vec![0.0, 0.0], "capture must not run the network");
+
+    graph.launch().expect("caller graph launch failed");
+    let result = bytes_to_f32(&stream.clone_dtoh(&output_buf).expect("D2H failed"));
+    assert_relative_eq!(result[0], 4.5, epsilon = 1e-3);
+    assert_relative_eq!(result[1], 4.5, epsilon = 1e-3);
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_multi_input() {
+    let ctx = cuda_ctx();
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let input_a = f32_to_bytes(&[1.0, 2.0, 3.0]);
+    let input_b = f32_to_bytes(&[1.0, 1.0, 1.0, 1.0, 1.0]);
+    let buf_a = stream.clone_htod(&input_a).expect("H2D failed");
+    let buf_b = stream.clone_htod(&input_b).expect("H2D failed");
+
+    // Baseline
+    let mut baseline_engine = load_engine("test_multi_input.engine", &ctx);
+    let mut baseline_out = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    {
+        let (pa, _) = buf_a.device_ptr(&stream);
+        let (pb, _) = buf_b.device_ptr(&stream);
+        let (op, _) = baseline_out.device_ptr_mut(&stream);
+        baseline_engine
+            .infer(&[bind(pa, 1), bind(pb, 1)], &[op], stream.cu_stream())
+            .expect("baseline failed");
+    }
+    let baseline = bytes_to_f32(&stream.clone_dtoh(&baseline_out).expect("D2H failed"));
+
+    // Graph path
+    let mut graph_engine = load_engine_with_graphs("test_multi_input.engine");
+    let mut graph_out = stream.alloc_zeros::<u8>(2 * 4).expect("alloc failed");
+    let (pa, _) = buf_a.device_ptr(&stream);
+    let (pb, _) = buf_b.device_ptr(&stream);
+    let (op, _) = graph_out.device_ptr_mut(&stream);
+
+    for pass in ["capture", "replay"] {
+        graph_engine
+            .infer(&[bind(pa, 1), bind(pb, 1)], &[op], stream.cu_stream())
+            .unwrap_or_else(|e| panic!("{pass} failed: {e}"));
+
+        let result = bytes_to_f32(&stream.clone_dtoh(&graph_out).expect("D2H failed"));
+        assert_eq!(
+            result, baseline,
+            "graph {pass} (multi-input) differs from baseline: {result:?} vs {baseline:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn test_cuda_graph_recaptures_when_one_input_batch_changes() {
+    let ctx = cuda_ctx();
+    let mut engine = load_engine_with_graphs("test_mixed_batch.engine");
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let rows = f32_to_bytes(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0]);
+    let index = i64_to_bytes(&[0, 1, 1]);
+    let rows_buf = stream.clone_htod(&rows).expect("H2D failed");
+    let index_buf = stream.clone_htod(&index).expect("H2D failed");
+    let mut picked_buf = stream.alloc_zeros::<u8>(3 * 4).expect("alloc failed");
+    let mut doubled_buf = stream.alloc_zeros::<u8>(2 * 3 * 4).expect("alloc failed");
+
+    // Pointers stay fixed across calls, so only the batches distinguish the
+    // cache entries. Outputs are zeroed before each call so a replayed stale
+    // graph shows up as rows written past the requested batch.
+    let cases: [(u32, u32, &[f32], &[f32]); 3] = [
+        (2, 3, &[6.0, 60.0, 60.0], &[2.0, 4.0, 6.0, 20.0, 40.0, 60.0]),
+        (2, 1, &[6.0, 0.0, 0.0], &[2.0, 4.0, 6.0, 20.0, 40.0, 60.0]),
+        (1, 1, &[6.0, 0.0, 0.0], &[2.0, 4.0, 6.0, 0.0, 0.0, 0.0]),
+    ];
+    for (n, m, want_picked, want_doubled) in cases {
+        stream.memset_zeros(&mut picked_buf).expect("memset failed");
+        stream
+            .memset_zeros(&mut doubled_buf)
+            .expect("memset failed");
+        let out_batches = {
+            let (rp, _) = rows_buf.device_ptr(&stream);
+            let (ip, _) = index_buf.device_ptr(&stream);
+            let (pp, _) = picked_buf.device_ptr_mut(&stream);
+            let (dp, _) = doubled_buf.device_ptr_mut(&stream);
+            engine
+                .infer(&[bind(rp, n), bind(ip, m)], &[pp, dp], stream.cu_stream())
+                .expect("inference failed")
+        };
+        assert_eq!(out_batches, &[m, n]);
+
+        let picked = bytes_to_f32(&stream.clone_dtoh(&picked_buf).expect("D2H failed"));
+        let doubled = bytes_to_f32(&stream.clone_dtoh(&doubled_buf).expect("D2H failed"));
+        assert_eq!(picked, want_picked, "picked for rows={n} index={m}");
+        assert_eq!(doubled, want_doubled, "doubled for rows={n} index={m}");
+    }
+}
+
+/// A/B the graph path against the baseline on a real rfdetr engine.
+///
+/// This is the only engine in `test/` that reports auxiliary streams, so it is
+/// the only one that exercises the non-blocking aux stream install. The toy
+/// engines are single-chain and TensorRT gives them zero aux streams, which
+/// means they cannot reach that code path at all.
+#[test]
+#[serial]
+fn test_cuda_graph_rfdetr_aux_streams() {
+    let ctx = cuda_ctx();
+    let stream = ctx.new_stream().expect("failed to create stream");
+
+    let engine_path = test_dir().join("rfdetr_eo_10d_784_b2.engine");
+    if !engine_path.exists() {
+        eprintln!("skipping test_cuda_graph_rfdetr_aux_streams: engine not present");
+        return;
+    }
+
+    let mut baseline_engine = {
+        let opts = Options::new(engine_path.to_string_lossy().to_string(), None);
+        Engine::new(&opts).expect("failed to load baseline rfdetr engine")
+    };
+
+    // If this fires the engine was recooked without aux stream fan-out and the
+    // test no longer covers what it claims to.
+    assert!(
+        baseline_engine.get_num_aux_streams() > 0,
+        "rfdetr engine reports no auxiliary streams, so this test is vacuous"
+    );
+
+    let input_info = &baseline_engine.get_input_dims()[0];
+    let batch = input_info.batch.min;
+    let input_data = match input_info.dtype == TensorDataType::FP32 {
+        true => f32_to_bytes(
+            &(0..input_info.elem_count() * batch as usize)
+                .map(|i| (i % 256) as f32 / 255.0)
+                .collect::<Vec<_>>(),
+        ),
+        false => (0..input_info.byte_size() * batch as usize)
+            .map(|i| (i % 256) as u8)
+            .collect(),
+    };
+    let output_bytes: usize = baseline_engine
+        .get_output_dims()
+        .iter()
+        .map(|t| t.byte_size() * t.batch.max as usize)
+        .sum();
+    let input_buf = stream.clone_htod(&input_data).expect("H2D failed");
+
+    let mut baseline_out = stream
+        .alloc_zeros::<u8>(output_bytes)
+        .expect("alloc failed");
+    {
+        let (ip, _) = input_buf.device_ptr(&stream);
+        let (op, _) = baseline_out.device_ptr_mut(&stream);
+        baseline_engine
+            .infer(&[bind(ip, batch)], &[op], stream.cu_stream())
+            .expect("baseline rfdetr inference failed");
+    }
+    let baseline = bytes_to_f32(&stream.clone_dtoh(&baseline_out).expect("D2H failed"));
+    assert!(
+        baseline.iter().all(|v| v.is_finite()),
+        "baseline output is not finite"
+    );
+    assert!(
+        baseline.iter().any(|&v| v != 0.0),
+        "baseline output is all zeros, so the comparison would be vacuous"
+    );
+
+    let mut graph_engine = {
+        let opts = Options::new(engine_path.to_string_lossy().to_string(), Some(4));
+        Engine::new(&opts).expect("failed to load graph rfdetr engine")
+    };
+    assert!(graph_engine.get_num_aux_streams() > 0);
+
+    let mut graph_out = stream
+        .alloc_zeros::<u8>(output_bytes)
+        .expect("alloc failed");
+    let (ip, _) = input_buf.device_ptr(&stream);
+    let (op, _) = graph_out.device_ptr_mut(&stream);
+
+    // First pass captures, second replays. Both must match the baseline.
+    for pass in ["capture", "replay"] {
+        stream.memset_zeros(&mut graph_out).expect("memset failed");
+        graph_engine
+            .infer(&[bind(ip, batch)], &[op], stream.cu_stream())
+            .unwrap_or_else(|e| panic!("rfdetr graph {pass} failed: {e}"));
+
+        let result = bytes_to_f32(&stream.clone_dtoh(&graph_out).expect("D2H failed"));
+        assert_eq!(
+            result.len(),
+            baseline.len(),
+            "rfdetr graph {pass} output length differs from baseline"
+        );
+        assert!(
+            result.iter().all(|v| v.is_finite()),
+            "rfdetr graph {pass} output is not finite"
+        );
+
+        let max_diff = baseline
+            .iter()
+            .zip(result.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff == 0.0,
+            "rfdetr graph {pass} differs from baseline: max_diff={max_diff}"
+        );
+    }
+
+    let stats = graph_engine.stats();
+    assert_eq!(stats.captures, 1);
+    assert_eq!(stats.capture_failures, 0);
+    assert_eq!(stats.cached_graphs, 1);
+    assert_eq!(stats.graph_launches, 1);
+    assert_eq!(stats.plain_enqueues, 1);
+    assert!(stats.failures.is_empty(), "{:?}", stats.failures);
 }

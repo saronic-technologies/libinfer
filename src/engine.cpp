@@ -5,6 +5,7 @@
 #include <NvInferRuntimeBase.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -145,9 +146,60 @@ static Dims inputProfileShape(const ICudaEngine &engine, const char *name,
   return shape;
 }
 
-Engine::Engine(const Options &options) : kEnginePath(options.path) {
+constexpr uint32_t kMaxConsecutiveCaptureFailures = 3;
+
+static bool streamIsCapturing(cudaStream_t stream) {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  checkCudaErrorCode(cudaStreamIsCapturing(stream, &status));
+  return status != cudaStreamCaptureStatusNone;
+}
+
+static std::string describeBatches(const std::vector<uint32_t> &batches) {
+  std::string out;
+  for (size_t i = 0; i < batches.size(); ++i) {
+    if (i > 0) {
+      out += 'x';
+    }
+    out += std::to_string(batches[i]);
+  }
+  return out;
+}
+
+bool Engine::CachedGraph::matches(rust::Slice<const Input> inputs,
+                                  rust::Slice<const uint64_t> outputs) const {
+  if (inputs.size() != inputPtrs.size() ||
+      outputs.size() != outputPtrs.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i].ptr != inputPtrs[i] || inputs[i].batch != inputBatches[i]) {
+      return false;
+    }
+  }
+  return std::equal(outputs.begin(), outputs.end(), outputPtrs.begin());
+}
+
+Engine::Engine(const Options &options)
+    : kEnginePath(options.path),
+      mCudaGraphCacheSize(options.cuda_graph_cache_size) {
   static std::once_flag logger_init;
   std::call_once(logger_init, init_logger);
+}
+
+Engine::~Engine() {
+  for (auto &entry : mGraphCache) {
+    cudaGraphExecDestroy(entry.exec);
+  }
+  mGraphCache.clear();
+
+  // Tear the execution context down before the auxiliary streams it holds
+  // pointers to, so TensorRT never sees a destroyed stream.
+  mContext.reset();
+
+  for (cudaStream_t auxStream : mAuxStreams) {
+    cudaStreamDestroy(auxStream);
+  }
+  mAuxStreams.clear();
 }
 
 void Engine::load() {
@@ -229,6 +281,20 @@ void Engine::load() {
   }
 
   resolve_output_batches();
+
+  // A graph freezes shape tensor values, which the cache key does not cover.
+  if (mCudaGraphCacheSize >= 0) {
+    for (int i = 0; i < mEngine->getNbIOTensors(); ++i) {
+      const char *name = mEngine->getIOTensorName(i);
+      if (mEngine->isShapeInferenceIO(name)) {
+        spdlog::warn("Disabling CUDA graphs: '{}' is a shape tensor", name);
+        mCudaGraphCacheSize = -1;
+        break;
+      }
+    }
+  }
+
+  install_aux_streams();
 }
 
 void Engine::resolve_output_batches() {
@@ -271,6 +337,41 @@ void Engine::resolve_output_batches() {
     }
   }
 }
+
+void Engine::install_aux_streams() {
+  const int32_t nbAuxStreams = mEngine->getNbAuxStreams();
+  if (nbAuxStreams <= 0) {
+    return;
+  }
+
+  // TensorRT creates its own auxiliary streams as blocking streams, which
+  // implicitly synchronize with the legacy default stream. enqueueV3 inserts
+  // event syncs between the main stream and those aux streams, so a graph
+  // capture spans them. Any legacy stream activity anywhere in the process
+  // then invalidates the capture with cudaErrorStreamCaptureImplicit, and
+  // TensorRT surfaces that as a Myelin check failure. Owning the streams and
+  // creating them non-blocking removes the legacy stream dependency.
+  mAuxStreams.reserve(static_cast<size_t>(nbAuxStreams));
+  for (int32_t i = 0; i < nbAuxStreams; ++i) {
+    cudaStream_t auxStream = nullptr;
+    checkCudaErrorCode(
+        cudaStreamCreateWithFlags(&auxStream, cudaStreamNonBlocking));
+    mAuxStreams.push_back(auxStream);
+  }
+
+  spdlog::debug("Created {} non-blocking auxiliary streams",
+                mAuxStreams.size());
+}
+
+bool Engine::enqueueV3(cudaStream_t stream) {
+  if (!mAuxStreams.empty()) {
+    mContext->setAuxStreams(mAuxStreams.data(),
+                            static_cast<int32_t>(mAuxStreams.size()));
+  }
+  return mContext->enqueueV3(stream);
+}
+
+size_t Engine::get_num_aux_streams() const { return mAuxStreams.size(); }
 
 std::vector<uint32_t> Engine::enqueue(rust::Slice<const Input> inputs,
                                       rust::Slice<const uint64_t> outputs,
@@ -351,10 +452,168 @@ std::vector<uint32_t> Engine::enqueue(rust::Slice<const Input> inputs,
     outputBatches.push_back(static_cast<uint32_t>(shape.d[0]));
   }
 
-  if (!mContext->enqueueV3(stream)) {
+  std::vector<uint32_t> batches;
+  batches.reserve(inputs.size());
+  for (const auto &input : inputs) {
+    batches.push_back(input.batch);
+  }
+
+  if (mCudaGraphCacheSize >= 0 && !streamIsCapturing(stream)) {
+    for (auto &entry : mGraphCache) {
+      if (entry.matches(inputs, outputs)) {
+        entry.lastUsed = ++mGraphCacheTick;
+        const cudaError_t status = cudaGraphLaunch(entry.exec, stream);
+        if (status != cudaSuccess) {
+          cudaGetLastError();
+          recordFailure(FailureSite::GraphLaunch, status);
+          checkCudaErrorCode(status);
+        }
+        mGraphLaunches++;
+        return outputBatches;
+      }
+    }
+
+    if (stream != nullptr && stream != cudaStreamLegacy &&
+        mConsecutiveCaptureFailures < kMaxConsecutiveCaptureFailures) {
+      capture(inputs, outputs, batches, stream);
+      return outputBatches;
+    }
+  }
+
+  enqueueOrThrow(batches, stream);
+  return outputBatches;
+}
+
+void Engine::enqueueOrThrow(const std::vector<uint32_t> &batches,
+                            cudaStream_t stream) {
+  if (batches != mLastEnqueuedBatches) {
+    mShapeChanges++;
+  }
+  mLastEnqueuedBatches = batches;
+  if (!enqueueV3(stream)) {
+    recordFailure(FailureSite::Enqueue, cudaGetLastError());
     throw std::runtime_error("Inference execution failed");
   }
-  return outputBatches;
+  mPlainEnqueues++;
+}
+
+void Engine::capture(rust::Slice<const Input> inputs,
+                     rust::Slice<const uint64_t> outputs,
+                     const std::vector<uint32_t> &batches,
+                     cudaStream_t stream) {
+  const auto started = std::chrono::steady_clock::now();
+
+  // Warm-up: flush deferred shape updates before capturing. TRT does
+  // CPU-side shape work on the first enqueueV3 after a shape change.
+  // Capturing that is unsafe.
+  // The warm-up output is this call's result, so the new graph is not launched.
+  enqueueOrThrow(batches, stream);
+  const cudaError_t syncStatus = cudaStreamSynchronize(stream);
+  if (syncStatus != cudaSuccess) {
+    cudaGetLastError();
+    recordFailure(FailureSite::Enqueue, syncStatus);
+    checkCudaErrorCode(syncStatus);
+  }
+
+  bool failed = false;
+  cudaError_t status =
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t graphExec = nullptr;
+  if (status == cudaSuccess) {
+    const bool enqueueOk = enqueueV3(stream);
+    status = cudaStreamEndCapture(stream, &graph);
+    if (status == cudaSuccess && !enqueueOk) {
+      status = cudaGetLastError();
+      failed = true;
+    }
+  }
+  if (status == cudaSuccess && !failed) {
+    status = cudaGraphInstantiate(&graphExec, graph, 0);
+  }
+  failed = failed || status != cudaSuccess;
+  if (graph != nullptr) {
+    cudaGraphDestroy(graph);
+  }
+
+  mCaptures++;
+  const uint64_t elapsed = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - started)
+          .count());
+  mCaptureHostNsTotal += elapsed;
+  mCaptureHostNsMax = std::max(mCaptureHostNsMax, elapsed);
+
+  // A failed capture leaves its error latched on this thread, where the next
+  // runtime launch would report it as its own. Clear it. The warm-up already
+  // produced this call's result, and the next miss captures again.
+  cudaGetLastError();
+  if (failed) {
+    mCaptureFailures++;
+    mConsecutiveCaptureFailures++;
+    recordFailure(FailureSite::Capture, status);
+    spdlog::warn("CUDA graph capture failed for batches={}: {}",
+                 describeBatches(batches), cudaGetErrorName(status));
+    if (mConsecutiveCaptureFailures == kMaxConsecutiveCaptureFailures) {
+      spdlog::warn("Stopping CUDA graph capture after {} consecutive failures",
+                   kMaxConsecutiveCaptureFailures);
+    }
+    return;
+  }
+  mConsecutiveCaptureFailures = 0;
+
+  if (mCudaGraphCacheSize > 0 &&
+      mGraphCache.size() >= static_cast<size_t>(mCudaGraphCacheSize)) {
+    auto lru = std::min_element(
+        mGraphCache.begin(), mGraphCache.end(),
+        [](const auto &a, const auto &b) { return a.lastUsed < b.lastUsed; });
+    spdlog::debug("Evicting CUDA graph for batches={}",
+                  describeBatches(lru->inputBatches));
+    cudaGraphExecDestroy(lru->exec);
+    mGraphCache.erase(lru);
+    mEvictions++;
+  }
+
+  CachedGraph cached;
+  cached.exec = graphExec;
+  for (const auto &input : inputs) {
+    cached.inputPtrs.push_back(input.ptr);
+  }
+  cached.inputBatches = batches;
+  cached.outputPtrs.assign(outputs.begin(), outputs.end());
+  cached.lastUsed = ++mGraphCacheTick;
+  mGraphCache.push_back(std::move(cached));
+}
+
+void Engine::recordFailure(FailureSite site, cudaError_t code) {
+  const int32_t cudaError = static_cast<int32_t>(code);
+  for (auto &failure : mFailures) {
+    if (failure.site == site && failure.cudaError == cudaError) {
+      failure.count++;
+      return;
+    }
+  }
+  mFailures.push_back(FailureCount{site, cudaError, 1});
+}
+
+EngineStats Engine::get_stats() const {
+  EngineStats stats{};
+  stats.graph_launches = mGraphLaunches;
+  stats.plain_enqueues = mPlainEnqueues;
+  stats.captures = mCaptures;
+  stats.capture_failures = mCaptureFailures;
+  stats.capture_disabled =
+      mConsecutiveCaptureFailures >= kMaxConsecutiveCaptureFailures;
+  stats.evictions = mEvictions;
+  stats.cached_graphs = mGraphCache.size();
+  stats.capture_host_ns_total = mCaptureHostNsTotal;
+  stats.capture_host_ns_max = mCaptureHostNsMax;
+  stats.shape_changes = mShapeChanges;
+  for (const auto &failure : mFailures) {
+    stats.failures.push_back(
+        EnqueueFailure{failure.site, failure.cudaError, failure.count});
+  }
+  return stats;
 }
 
 rust::Vec<uint32_t> Engine::infer(rust::Slice<const Input> inputs,
